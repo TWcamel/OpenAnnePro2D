@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.tar.gz
+*.zip
+*.asar
+*_backup.json
+ap2d_keymap_backup.json
+HexcoreLink_*
+hexcore_asar/
+annepro2-firmware/
+.DS_Store
+.vscode/
+.idea/

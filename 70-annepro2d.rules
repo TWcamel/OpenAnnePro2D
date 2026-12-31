@@ -1,0 +1,7 @@
+# HEXCORE AnnePro 2D (Normal mode & IAP Bootloader mode)
+# Install:
+#   sudo cp 70-annepro2d.rules /etc/udev/rules.d/70-annepro2d.rules
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+# (Then unplug & replug your AnnePro 2D once.)
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3311", ATTRS{idProduct}=="a298", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="3311", ATTRS{idProduct}=="a298", MODE="0660", TAG+="uaccess"

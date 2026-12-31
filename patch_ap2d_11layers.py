@@ -1,0 +1,835 @@
+#!/usr/bin/env python3
+"""
+Anne Pro 2D (3311:a298) Firmware 3.08 -> 11-Layer (TOP + FN1..FN9 + TAP) Binary Patcher.
+
+Zero sacrificed features:
+- Preserves 100% of stock 3.08 USB 1000Hz NKRO, BLE 5.0 4-host, direct-drive RGB (20 effects),
+  IMU motion sensor / Gamepad mode, TAP layer (Layer 3), Magic FN, Macros (Layers 0..6),
+  USB suspend fix, and macOS CapsLock LED fix.
+- Expands onboard keymap from 5 layers (0..4) to 11 layers (0..10):
+    Layer 0 : TOP  (Base)
+    Layer 1 : FN1  (MO=0xA0C1, TG=0xA0D1)
+    Layer 2 : FN2  (MO=0xA0C2, TG=0xA0D2)
+    Layer 3 : TAP  (Dedicated Tap layer, untouched)
+    Layer 4 : FN3  (MO=0xA0C4, TG=0xA0D4)
+    Layer 5 : FN4  (MO=0xA0C5, TG=0xA0D5)
+    Layer 6 : FN5  (MO=0xA0C6, TG=0xA0D6)
+    Layer 7 : FN6  (MO=0xA0C7, TG=0xA0D7)
+    Layer 8 : FN7  (MO=0xA0C8, TG=0xA0D8)
+    Layer 9 : FN8  (MO=0xA0C9, TG=0xA0D9)
+    Layer 10: FN9  (MO=0xA0CA, TG=0xA0DA)
+    Base    :      (MO=0xA0C0, TG=0xA0D0 -> return to Layer 0)
+- Places relocated keymap_ram (11 * 122 = 1342 B) in verified unused SRAM 0x20003A18..0x20003F55.
+- Places expanded pressed_keys_bitmask (11 * 10 = 110 B) in freed old keymap .bss 0x200012A8..0x20001315.
+- Stores all 11 layers in existing External SPI NOR Flash Sector 2 (0x2000..0x2AFF, 256 B/layer).
+- Backward-compatible migration: preserves existing custom Layers 0..4 on first boot after upgrade.
+"""
+import hashlib
+import os
+import struct
+import sys
+
+from thumb_disasm import disasm_range
+from rgb_effects_asm import emit_rgb_effects
+
+STOCK_BIN_CANDIDATES = (
+    "firmware/stock/annepro2_discovery_KEY_APP.bin",
+    "annepro2-firmware/annepro2d/firmware/3.08/annepro2_discovery_KEY_APP.bin",
+)
+STOCK_BIN = next((p for p in STOCK_BIN_CANDIDATES if os.path.isfile(p)), STOCK_BIN_CANDIDATES[0])
+STOCK_SHA256 = "ab7a91fe4150b18face32df40cb122b8fa95e4821ebeac63927b60ca6f69f7c1"
+OUT_BIN = "annepro2_discovery_KEY_APP_3.08_11layers.bin"
+
+BASE_ADDR = 0x4000
+PATCH_BASE = 0x14000  # Inside verified free Internal Flash (0x13A74..0x1FFFF)
+
+NUM_LAYERS = 11        # 0..10 (10 typing/FN layers + Layer 3 TAP)
+MAX_LAYER = NUM_LAYERS - 1
+KEYMAP_RAM_NEW = 0x20003A18  # 1342 B -> 0x20003A18..0x20003F55 (166 B free before 0x20003FFC)
+PRESSED_MASK_NEW = 0x200012A8  # 110 B -> 0x200012A8..0x20001315 (old freed keymap_ram in .bss)
+
+
+def encode_bl(from_addr, to_addr):
+    """Encode ARMv6-M 32-bit Thumb BL instruction."""
+    offset = to_addr - (from_addr + 4)
+    assert -16777216 <= offset <= 16777214 and (offset & 1) == 0, f"BL out of range: {hex(from_addr)}->{hex(to_addr)}"
+    imm = offset & 0x1FFFFFF
+    S = (imm >> 24) & 1
+    I1 = (imm >> 23) & 1
+    I2 = (imm >> 22) & 1
+    imm10 = (imm >> 12) & 0x3FF
+    imm11 = (imm >> 1) & 0x7FF
+    J1 = (1 - I1) ^ S
+    J2 = (1 - I2) ^ S
+    hw1 = 0xF000 | (S << 10) | imm10
+    hw2 = 0xD000 | (J1 << 13) | (1 << 12) | (J2 << 11) | imm11
+    return struct.pack("<HH", hw1, hw2)
+
+
+def encode_b(from_addr, to_addr):
+    """Encode 16-bit Thumb unconditional branch B."""
+    offset = to_addr - (from_addr + 4)
+    assert -2048 <= offset <= 2046 and (offset & 1) == 0, f"B out of range: {hex(from_addr)}->{hex(to_addr)}"
+    imm11 = (offset >> 1) & 0x7FF
+    return struct.pack("<H", 0xE000 | imm11)
+
+
+def encode_bcc(cond, from_addr, to_addr):
+    """Encode 16-bit Thumb conditional branch B<cond>."""
+    conds = {"eq":0,"ne":1,"cs":2,"hs":2,"cc":3,"lo":3,"mi":4,"pl":5,"vs":6,"vc":7,"hi":8,"ls":9,"ge":10,"lt":11,"gt":12,"le":13}
+    c = conds[cond]
+    offset = to_addr - (from_addr + 4)
+    assert -256 <= offset <= 254 and (offset & 1) == 0, f"B{cond} out of range: {hex(from_addr)}->{hex(to_addr)}"
+    imm8 = (offset >> 1) & 0xFF
+    return struct.pack("<H", 0xD000 | (c << 8) | imm8)
+
+
+class ThumbAsm:
+    """Minimal, strict, two-pass ARMv6-M Thumb assembler."""
+    def __init__(self, org):
+        self.org = org
+        self.ops = []
+        self.labels = {}
+        self.lits = []  # (label_name, uint32_val)
+        self._lit_seq = 0
+
+    def label(self, name):
+        self.ops.append(("label", name))
+
+    def align4(self):
+        self.ops.append(("align4",))
+
+    def emit16(self, hw):
+        self.ops.append(("h16", hw))
+
+    def emit32(self, w):
+        self.ops.append(("w32", w))
+
+    def emit_bytes(self, data):
+        self.ops.append(("bytes", bytes(data)))
+
+    def ands(self, rd, rm):
+        self.emit16(0x4000 | (rm << 3) | rd)
+
+    def eors(self, rd, rm):
+        self.emit16(0x4040 | (rm << 3) | rd)
+
+    def rsbs_0(self, rd, rn):
+        self.emit16(0x4240 | (rn << 3) | rd)
+
+    def ldrb_r(self, rt, rn, rm):
+        self.emit16(0x5C00 | (rm << 6) | (rn << 3) | rt)
+
+    def strb_r(self, rt, rn, rm):
+        self.emit16(0x5400 | (rm << 6) | (rn << 3) | rt)
+
+    def ldr_r(self, rt, rn, rm):
+        self.emit16(0x5800 | (rm << 6) | (rn << 3) | rt)
+
+    def ldr_lbl(self, rt, target_lbl):
+        lbl = f"__lbl_{self._lit_seq}_{target_lbl}"
+        self._lit_seq += 1
+        self.lits.append((lbl, ("sym", target_lbl)))
+        self.ops.append(("ldr_lit", rt, lbl))
+
+    def push(self, regs, lr=False):
+        mask = sum(1 << r for r in regs) | (0x100 if lr else 0)
+        self.emit16(0xB400 | mask)
+
+    def pop(self, regs, pc=False):
+        mask = sum(1 << r for r in regs) | (0x100 if pc else 0)
+        self.emit16(0xBC00 | mask)
+
+    def bx_lr(self):
+        self.emit16(0x4770)
+
+    def nop(self):
+        self.emit16(0xBF00)
+
+    def sub_sp(self, n):
+        assert n % 4 == 0 and 0 <= n <= 508
+        self.emit16(0xB080 | (n >> 2))
+
+    def add_sp(self, n):
+        assert n % 4 == 0 and 0 <= n <= 508
+        self.emit16(0xB000 | (n >> 2))
+
+    def movs_i(self, rd, imm8):
+        assert 0 <= rd <= 7 and 0 <= imm8 <= 255
+        self.emit16(0x2000 | (rd << 8) | imm8)
+
+    def cmp_i(self, rn, imm8):
+        assert 0 <= rn <= 7 and 0 <= imm8 <= 255
+        self.emit16(0x2800 | (rn << 8) | imm8)
+
+    def adds_i8(self, rd, imm8):
+        assert 0 <= rd <= 7 and 0 <= imm8 <= 255
+        self.emit16(0x3000 | (rd << 8) | imm8)
+
+    def subs_i8(self, rd, imm8):
+        assert 0 <= rd <= 7 and 0 <= imm8 <= 255
+        self.emit16(0x3800 | (rd << 8) | imm8)
+
+    def adds_r(self, rd, rn, rm):
+        self.emit16(0x1800 | (rm << 6) | (rn << 3) | rd)
+
+    def adds_i3(self, rd, rn, imm3):
+        assert 0 <= imm3 <= 7
+        self.emit16(0x1C00 | (imm3 << 6) | (rn << 3) | rd)
+
+    def subs_r(self, rd, rn, rm):
+        self.emit16(0x1A00 | (rm << 6) | (rn << 3) | rd)
+
+    def subs_i3(self, rd, rn, imm3):
+        assert 0 <= imm3 <= 7
+        self.emit16(0x1E00 | (imm3 << 6) | (rn << 3) | rd)
+
+    def lsls_i(self, rd, rm, imm5):
+        assert 0 <= imm5 <= 31
+        self.emit16(0x0000 | (imm5 << 6) | (rm << 3) | rd)
+
+    def lsrs_i(self, rd, rm, imm5):
+        assert 1 <= imm5 <= 32
+        self.emit16(0x0800 | ((imm5 & 31) << 6) | (rm << 3) | rd)
+
+    def mov_r(self, rd, rm):
+        # High-register mov (does not set flags)
+        self.emit16(0x4600 | ((rd & 8) << 4) | (rm << 3) | (rd & 7))
+
+    def mov_from_sp(self, rd):
+        self.mov_r(rd, 13)
+
+    def lsls_r(self, rd, rm):
+        self.emit16(0x4080 | (rm << 3) | rd)
+
+    def orrs(self, rd, rm):
+        self.emit16(0x4300 | (rm << 3) | rd)
+
+    def bics(self, rd, rm):
+        self.emit16(0x4380 | (rm << 3) | rd)
+
+    def tst(self, rn, rm):
+        self.emit16(0x4200 | (rm << 3) | rn)
+
+    def cmp_r(self, rn, rm):
+        self.emit16(0x4280 | (rm << 3) | rn)
+
+    def muls(self, rd, rn):
+        self.emit16(0x4340 | (rn << 3) | rd)
+
+    def uxtb(self, rd, rm):
+        self.emit16(0xB2C0 | (rm << 3) | rd)
+
+    def str_i(self, rt, rn, off=0):
+        assert off % 4 == 0 and 0 <= off <= 124
+        self.emit16(0x6000 | ((off >> 2) << 6) | (rn << 3) | rt)
+
+    def ldr_i(self, rt, rn, off=0):
+        assert off % 4 == 0 and 0 <= off <= 124
+        self.emit16(0x6800 | ((off >> 2) << 6) | (rn << 3) | rt)
+
+    def strb_i(self, rt, rn, off=0):
+        assert 0 <= off <= 31
+        self.emit16(0x7000 | (off << 6) | (rn << 3) | rt)
+
+    def ldrb_i(self, rt, rn, off=0):
+        assert 0 <= off <= 31
+        self.emit16(0x7800 | (off << 6) | (rn << 3) | rt)
+
+    def strh_i(self, rt, rn, off=0):
+        assert off % 2 == 0 and 0 <= off <= 62
+        self.emit16(0x8000 | ((off >> 1) << 6) | (rn << 3) | rt)
+
+    def ldrh_i(self, rt, rn, off=0):
+        assert off % 2 == 0 and 0 <= off <= 62
+        self.emit16(0x8800 | ((off >> 1) << 6) | (rn << 3) | rt)
+
+    def str_sp(self, rt, off=0):
+        assert off % 4 == 0 and 0 <= off <= 1020
+        self.emit16(0x9000 | (rt << 8) | (off >> 2))
+
+    def ldr_sp(self, rt, off=0):
+        assert off % 4 == 0 and 0 <= off <= 1020
+        self.emit16(0x9800 | (rt << 8) | (off >> 2))
+
+    def ldr_lit(self, rt, val):
+        lbl = f"__lit_{self._lit_seq}_{val:08x}"
+        self._lit_seq += 1
+        self.lits.append((lbl, val))
+        self.ops.append(("ldr_lit", rt, lbl))
+
+    def bl(self, target):
+        self.ops.append(("bl", target))
+
+    def b(self, target):
+        self.ops.append(("b", target))
+
+    def bcc(self, cond, target):
+        self.ops.append(("bcc", cond, target))
+
+    def flush_pool(self):
+        if not self.lits:
+            return
+        self.align4()
+        for lbl, val in self.lits:
+            self.label(lbl)
+            if isinstance(val, tuple) and val[0] == "sym":
+                self.ops.append(("w32_sym", val[1]))
+            else:
+                self.emit32(val)
+        self.lits = []
+
+    def assemble(self):
+        self.flush_pool()
+        # Pass 1: compute addresses
+        pc = self.org
+        self.labels = {}
+        for op in self.ops:
+            k = op[0]
+            if k == "label":
+                self.labels[op[1]] = pc
+            elif k == "align4":
+                if pc & 3:
+                    pc += 2
+            elif k in ("h16", "ldr_lit", "b", "bcc"):
+                pc += 2
+            elif k in ("w32", "w32_sym", "bl"):
+                pc += 4
+            elif k == "bytes":
+                pc += len(op[1])
+        # Pass 2: emit bytes
+        out = bytearray()
+        pc = self.org
+        for op in self.ops:
+            k = op[0]
+            if k == "label":
+                pass
+            elif k == "align4":
+                if pc & 3:
+                    out += struct.pack("<H", 0xBF00)  # nop
+                    pc += 2
+            elif k == "h16":
+                out += struct.pack("<H", op[1])
+                pc += 2
+            elif k == "w32":
+                out += struct.pack("<I", op[1])
+                pc += 4
+            elif k == "w32_sym":
+                out += struct.pack("<I", self.labels[op[1]])
+                pc += 4
+            elif k == "bytes":
+                out += op[1]
+                pc += len(op[1])
+            elif k == "bl":
+                tgt = self.labels[op[1]] if isinstance(op[1], str) else op[1]
+                out += encode_bl(pc, tgt)
+                pc += 4
+            elif k == "b":
+                tgt = self.labels[op[1]] if isinstance(op[1], str) else op[1]
+                out += encode_b(pc, tgt)
+                pc += 2
+            elif k == "bcc":
+                tgt = self.labels[op[2]] if isinstance(op[2], str) else op[2]
+                out += encode_bcc(op[1], pc, tgt)
+                pc += 2
+            elif k == "ldr_lit":
+                rt, lbl = op[1], op[2]
+                lit_pc = self.labels[lbl]
+                base_pc = (pc + 4) & ~3
+                diff = lit_pc - base_pc
+                assert diff >= 0 and diff % 4 == 0 and (diff >> 2) <= 255, f"LDR lit out of range at {hex(pc)} -> {hex(lit_pc)}"
+                out += struct.pack("<H", 0x4800 | (rt << 8) | (diff >> 2))
+                pc += 2
+        return bytes(out), self.labels
+
+
+def build_patch_code():
+    a = ThumbAsm(PATCH_BASE)
+
+    # ------------------------------------------------------------------
+    # 1. patch_init_keymap (called from 0x007742)
+    #    - Redirects [0x20000338] and [0x20000340] to KEYMAP_RAM_NEW
+    #    - Calls 0x008894(0x2000033c)
+    #    - Calls patch_load_keymap(); if == 1, calls patch_load_default_keymap()
+    # ------------------------------------------------------------------
+    a.label("patch_init_keymap")
+    a.push([4], lr=True)
+    a.ldr_lit(0, KEYMAP_RAM_NEW)
+    a.ldr_lit(1, 0x20000334)
+    a.str_i(0, 1, 0x4)   # [0x20000338] = KEYMAP_RAM_NEW
+    a.str_i(0, 1, 0xc)   # [0x20000340] = KEYMAP_RAM_NEW
+    a.adds_i8(1, 0x8)    # r1 = 0x2000033c
+    a.mov_r(0, 1)
+    a.bl(0x008894)       # set_device_desc(0x2000033c)
+    a.bl("patch_load_keymap")
+    a.cmp_i(0, 1)
+    a.bcc("ne", "init_done")
+    a.bl("patch_load_default_keymap")
+    a.label("init_done")
+    a.pop([4], pc=True)
+
+    # ------------------------------------------------------------------
+    # 2. patch_load_default_keymap (called from 0x007294 & patch_init_keymap)
+    #    - Copies 5 stock layers (610 B) from 0x72b0 to KEYMAP_RAM_NEW
+    #    - Fills layers 5..10 (6 * 61 = 366 uint16s) with 0xF000 (transparent)
+    # ------------------------------------------------------------------
+    a.label("patch_load_default_keymap")
+    a.push([4, 5, 6], lr=True)
+    a.ldr_lit(0, KEYMAP_RAM_NEW)
+    a.ldr_lit(1, 0x000072B0)
+    a.ldr_lit(2, 610)
+    a.bl(0x0057AC)       # memcpy(KEYMAP_RAM_NEW, 0x72B0, 610)
+    a.ldr_lit(4, KEYMAP_RAM_NEW + 610)
+    a.ldr_lit(5, (NUM_LAYERS - 5) * 61)
+    a.movs_i(6, 0xF0)
+    a.lsls_i(6, 6, 8)    # r6 = 0xF000
+    a.label("def_fill_loop")
+    a.strh_i(6, 4, 0)
+    a.adds_i3(4, 4, 2)
+    a.subs_i3(5, 5, 1)
+    a.bcc("ne", "def_fill_loop")
+    a.pop([4, 5, 6], pc=True)
+
+    # ------------------------------------------------------------------
+    # 3. patch_load_keymap (called from 0x007514 & patch_init_keymap)
+    #    - Loads Layers 0..10 from External SPI Flash 0x2000 + (L << 8)
+    #    - Layers 0..4: checksum mismatch returns 1 (restore defaults)
+    #    - Layers 5..10: checksum mismatch fills that layer with 0xF000 (smooth upgrade!)
+    # ------------------------------------------------------------------
+    a.label("patch_load_keymap")
+    a.push([4, 5, 6, 7], lr=True)
+    a.sub_sp(4)          # [sp+0] = uint16_t stored_crc
+    a.movs_i(4, 0)       # r4 = layer (0..10)
+    a.ldr_lit(5, KEYMAP_RAM_NEW)  # r5 = dst ptr
+    a.movs_i(6, 0x80)
+    a.lsls_i(6, 6, 6)    # r6 = 0x2000 (SPI Flash addr)
+    a.label("load_loop")
+    # spi_read(dst=r5, addr=r6, len=122)
+    a.mov_r(0, 5)
+    a.mov_r(1, 6)
+    a.movs_i(2, 122)
+    a.bl(0x0088EA)
+    # calc_crc = calc_xor_55aa(dst=r5, count=61)
+    a.mov_r(0, 5)
+    a.movs_i(1, 61)
+    a.bl(0x00893A)
+    a.mov_r(7, 0)        # r7 = calc_crc
+    # spi_read(sp, addr=r6+122, len=2)
+    a.mov_from_sp(0)
+    a.mov_r(1, 6)
+    a.adds_i8(1, 122)
+    a.movs_i(2, 2)
+    a.bl(0x0088EA)
+    a.mov_from_sp(0)
+    a.ldrh_i(0, 0, 0)    # r0 = stored_crc
+    a.cmp_r(7, 0)
+    a.bcc("eq", "load_layer_ok")
+    # Mismatch! If layer < 5 -> return 1; else fill layer with 0xF000
+    a.cmp_i(4, 5)
+    a.bcc("ge", "load_fill_transparent")
+    a.movs_i(0, 1)
+    a.add_sp(4)
+    a.pop([4, 5, 6, 7], pc=True)
+
+    a.label("load_fill_transparent")
+    a.mov_r(0, 5)        # ptr
+    a.movs_i(1, 61)      # count
+    a.movs_i(2, 0xF0)
+    a.lsls_i(2, 2, 8)    # 0xF000
+    a.label("load_fill_loop")
+    a.strh_i(2, 0, 0)
+    a.adds_i3(0, 0, 2)
+    a.subs_i3(1, 1, 1)
+    a.bcc("ne", "load_fill_loop")
+
+    a.label("load_layer_ok")
+    a.adds_i8(5, 122)    # dst += 122
+    a.movs_i(0, 1)
+    a.lsls_i(0, 0, 8)    # 0x100
+    a.adds_r(6, 6, 0)    # spi_addr += 0x100
+    a.adds_i3(4, 4, 1)   # layer++
+    a.cmp_i(4, NUM_LAYERS)
+    a.bcc("lt", "load_loop")
+    a.movs_i(0, 0)       # success
+    a.add_sp(4)
+    a.pop([4, 5, 6, 7], pc=True)
+
+    a.flush_pool()
+
+    # ------------------------------------------------------------------
+    # 4. patch_save_keymap (called from 0x00764E)
+    #    - Wakes SPI flash, erases Sector 2 (0x2000, 4 KB)
+    #    - Writes all 11 layers (0..10) + 0x55AA XOR checksum to 0x2000 + (L << 8)
+    # ------------------------------------------------------------------
+    a.label("patch_save_keymap")
+    a.push([4, 5, 6], lr=True)
+    a.sub_sp(8)          # 8-byte aligned SP; [sp+0] = uint16_t crc
+    a.bl(0x0088FC)       # spi_wake()
+    a.movs_i(6, 0x80)
+    a.lsls_i(6, 6, 6)    # r6 = 0x2000
+    a.mov_r(0, 6)
+    a.bl(0x0088C6)       # spi_erase(0x2000)
+    a.movs_i(4, 0)       # layer = 0
+    a.ldr_lit(5, KEYMAP_RAM_NEW)  # src ptr
+    a.label("save_loop")
+    a.mov_r(0, 5)
+    a.movs_i(1, 61)
+    a.bl(0x00893A)       # crc = calc_xor_55aa(src, 61)
+    a.mov_from_sp(1)
+    a.strh_i(0, 1, 0)
+    # spi_write(src=r5, addr=r6, len=122)
+    a.mov_r(0, 5)
+    a.mov_r(1, 6)
+    a.movs_i(2, 122)
+    a.bl(0x0088D8)
+    # spi_write(sp, addr=r6+122, len=2)
+    a.mov_from_sp(0)
+    a.mov_r(1, 6)
+    a.adds_i8(1, 122)
+    a.movs_i(2, 2)
+    a.bl(0x0088D8)
+    a.adds_i8(5, 122)
+    a.movs_i(0, 1)
+    a.lsls_i(0, 0, 8)
+    a.adds_r(6, 6, 0)
+    a.adds_i3(4, 4, 1)
+    a.cmp_i(4, NUM_LAYERS)
+    a.bcc("lt", "save_loop")
+    a.add_sp(8)
+    a.pop([4, 5, 6], pc=True)
+
+    # ------------------------------------------------------------------
+    # 5. patch_mark_key_pressed(r0=layer, r1=pos) (called from 0x00667C)
+    #    - Sets bit (1 << col) in PRESSED_MASK_NEW[layer][row]
+    #    - Safe bounds check: layer <= 10, row < 5, col < 14
+    # ------------------------------------------------------------------
+    a.label("patch_mark_key_pressed")
+    a.push([4, 5, 6], lr=True)
+    a.cmp_i(0, MAX_LAYER)
+    a.bcc("hi", "mark_done")
+    a.mov_r(2, 1)
+    a.uxtb(2, 2)         # r2 = col
+    a.cmp_i(2, 14)
+    a.bcc("hs", "mark_done")
+    a.lsrs_i(3, 1, 8)
+    a.uxtb(3, 3)         # r3 = row
+    a.cmp_i(3, 5)
+    a.bcc("hs", "mark_done")
+    # addr = PRESSED_MASK_NEW + layer*10 + row*2
+    a.lsls_i(4, 0, 2)
+    a.adds_r(0, 4, 0)    # layer * 5
+    a.lsls_i(0, 0, 1)    # layer * 10
+    a.lsls_i(3, 3, 1)    # row * 2
+    a.adds_r(0, 0, 3)
+    a.ldr_lit(4, PRESSED_MASK_NEW)
+    a.adds_r(4, 4, 0)
+    a.ldrh_i(5, 4, 0)
+    a.movs_i(0, 1)
+    a.lsls_r(0, 2)       # 1 << col
+    a.orrs(5, 0)
+    a.strh_i(5, 4, 0)
+    a.label("mark_done")
+    a.pop([4, 5, 6], pc=True)
+
+    # ------------------------------------------------------------------
+    # 6. patch_release_held_layers_1_to_10(r0=pos) (called from Sites B & C)
+    #    - Loops layer = 1..10 (skipping 3 = TAP)
+    #    - If bit (1 << col) is set in PRESSED_MASK_NEW[layer][row]:
+    #        clears bit, fetches get_keycode(layer, pos), calls process_key_up(kc, pos, pos)
+    # ------------------------------------------------------------------
+    a.label("patch_release_held_layers_1_to_10")
+    a.push([3, 4, 5, 6, 7], lr=True)
+    a.mov_r(5, 0)        # r5 = pos
+    a.mov_r(6, 5)
+    a.uxtb(6, 6)         # r6 = col
+    a.cmp_i(6, 14)
+    a.bcc("hs", "rel_done")
+    a.lsrs_i(7, 5, 8)
+    a.uxtb(7, 7)         # r7 = row
+    a.cmp_i(7, 5)
+    a.bcc("hs", "rel_done")
+    a.movs_i(4, 1)       # r4 = layer (1..10)
+    a.label("rel_loop")
+    a.cmp_i(4, 3)        # skip Layer 3 (TAP)
+    a.bcc("eq", "rel_next")
+    # addr = PRESSED_MASK_NEW + r4*10 + row*2
+    a.lsls_i(0, 4, 2)
+    a.adds_r(0, 0, 4)
+    a.lsls_i(0, 0, 1)    # layer*10
+    a.lsls_i(1, 7, 1)    # row*2
+    a.adds_r(0, 0, 1)
+    a.ldr_lit(1, PRESSED_MASK_NEW)
+    a.adds_r(0, 1, 0)    # r0 = &mask[layer][row]
+    a.ldrh_i(1, 0, 0)    # r1 = mask
+    a.movs_i(2, 1)
+    a.lsls_r(2, 6)       # r2 = 1 << col
+    a.tst(1, 2)
+    a.bcc("eq", "rel_next")
+    a.bics(1, 2)
+    a.strh_i(1, 0, 0)
+    # get_keycode(r0=layer, r1=pos)
+    a.mov_r(0, 4)
+    a.mov_r(1, 5)
+    a.bl(0x007820)
+    # process_key_up(r0=kc, r1=pos, r2=pos)
+    a.mov_r(1, 5)
+    a.mov_r(2, 5)
+    a.bl(0x006B64)
+    a.label("rel_next")
+    a.adds_i3(4, 4, 1)
+    a.cmp_i(4, NUM_LAYERS)
+    a.bcc("lt", "rel_loop")
+    a.label("rel_done")
+    a.pop([3, 4, 5, 6, 7], pc=True)
+
+    # ------------------------------------------------------------------
+    # 7. patch_check_scan_layer (called from 0x0077DE inside scan_special_keys)
+    #    - In/Out: r5 = layer index; skips layer 3 (TAP) -> sets r5=4; outputs r6 = uxtb(r5)
+    #    - Preserves r0, r1, r2, r3, r4, r7!
+    # ------------------------------------------------------------------
+    a.label("patch_check_scan_layer")
+    a.cmp_i(5, 3)
+    a.bcc("ne", "scan_not3")
+    a.movs_i(5, 4)
+    a.label("scan_not3")
+    a.uxtb(6, 5)
+    a.bx_lr()
+
+    # ------------------------------------------------------------------
+    # 8. patch_special_extra(r0=keycode_lo, r1=pressed) (called from 0x0081A6)
+    #    - Handles original 0xA002 (Gamepad toggle) -> bl 0x00B144
+    #    - Adds 0xA0D0..0xA0DA (Toggle Layer TG(0..10), skipping 3=TAP)
+    #      On key-down (r1 == 1):
+    #        if L == 0 or active_layer == L -> active_layer = 0
+    #        else -> active_layer = L
+    # ------------------------------------------------------------------
+    a.label("patch_special_extra")
+    a.push([4], lr=True)
+    a.cmp_i(1, 1)        # only act on key-down (pressed == 1)
+    a.bcc("ne", "extra_done")
+    a.cmp_i(0, 0x02)     # original 0xA002 = Gamepad toggle
+    a.bcc("ne", "extra_check_tg")
+    a.bl(0x00B144)
+    a.b("extra_done")
+
+    a.label("extra_check_tg")
+    a.subs_i8(0, 0xD0)
+    a.uxtb(0, 0)         # wait: if original r0 < 0xD0, subs wrapped > 0x0A
+    a.cmp_i(0, MAX_LAYER)
+    a.bcc("hi", "extra_done")
+    a.cmp_i(0, 3)        # never toggle into TAP layer (3)
+    a.bcc("eq", "extra_done")
+    a.ldr_lit(4, 0x200026FA)  # active_layer
+    a.ldrb_i(2, 4, 0)    # current active_layer
+    a.cmp_r(2, 0)
+    a.bcc("ne", "extra_set_layer")
+    a.movs_i(0, 0)       # toggle off -> back to Layer 0
+    a.label("extra_set_layer")
+    a.bl(0x006FB4)       # set_active_layer(r0)
+    a.label("extra_done")
+    a.pop([4], pc=True)
+
+    # ------------------------------------------------------------------
+    # 9. patch_macro_pre(r0=layer, r1=row, r2=col) (called from 0x007A6C)
+    #    - Original macro SPI flash map (0x20100..0x207FF) holds 7 layers (0..6).
+    #    - Sets r3 = col, r4 = 0x20002894 (as expected by 0x007A7A..0x007AAC).
+    #    - Returns r2 = 0 (proceed to 0x007A7A) if layer < 7 and [0x20002894] != 1,
+    #      else r2 = 1 (abort cleanly to 0x007A76 return 0).
+    # ------------------------------------------------------------------
+    a.label("patch_macro_pre")
+    a.mov_r(3, 2)              # r3 = col
+    a.ldr_lit(4, 0x20002894)   # r4 = macro_state ptr
+    a.cmp_i(0, 7)
+    a.bcc("hs", "macro_abort")
+    a.ldrb_i(2, 4, 0)
+    a.cmp_i(2, 1)
+    a.bcc("eq", "macro_abort")
+    a.movs_i(2, 0)
+    a.bx_lr()
+    a.label("macro_abort")
+    a.movs_i(2, 1)
+    a.bx_lr()
+
+    a.flush_pool()
+    emit_rgb_effects(a)
+    return a.assemble()
+
+
+def verify_and_patch(buf, addr, expected_hex, new_bytes, desc):
+    off = addr - BASE_ADDR
+    exp = bytes.fromhex(expected_hex)
+    actual = bytes(buf[off:off+len(exp)])
+    assert actual == exp, f"[{desc}] @0x{addr:06x} mismatch! expected={exp.hex()} actual={actual.hex()}"
+    assert len(new_bytes) == len(exp), f"[{desc}] length mismatch: {len(new_bytes)} vs {len(exp)}"
+    buf[off:off+len(new_bytes)] = new_bytes
+    print(f"  [OK] 0x{addr:06x} ({len(new_bytes):2d} B): {desc}")
+
+
+def main():
+    raw = open(STOCK_BIN, "rb").read()
+    sha = hashlib.sha256(raw).hexdigest()
+    assert sha == STOCK_SHA256, f"Stock firmware SHA-256 mismatch: {sha}"
+    print(f"Verified stock AP2D 3.08 KEY_APP.bin: {len(raw)} B, SHA-256={sha}")
+
+    # Pad to PATCH_BASE (0x14000) with 0xFF
+    pad_len = (PATCH_BASE - BASE_ADDR) - len(raw)
+    assert pad_len >= 0
+    buf = bytearray(raw) + bytearray([0xFF] * pad_len)
+
+    # Assemble patch code cave at PATCH_BASE
+    patch_code, labels = build_patch_code()
+    print(f"Assembled patch code cave @ 0x{PATCH_BASE:06x}: {len(patch_code)} bytes")
+    for k, v in sorted(labels.items(), key=lambda kv: kv[1]):
+        if not k.startswith("__lit"):
+            print(f"  0x{v:06x}: {k}")
+    buf += patch_code
+    # Pad total size to 4-byte alignment
+    while len(buf) % 4 != 0:
+        buf.append(0xFF)
+
+    print("\nApplying surgical hooks:")
+
+    # Hook 1: 0x007742 init_keymap -> patch_init_keymap
+    h1 = struct.pack("<H", 0xB580) + encode_bl(0x007744, labels["patch_init_keymap"]) + struct.pack("<H", 0xBD01)
+    verify_and_patch(buf, 0x007742, "80b5 5b48 01f0a5f8", h1, "init_keymap -> patch_init_keymap")
+
+    # Hook 2: 0x007294 load_default_keymap -> patch_load_default_keymap
+    h2 = struct.pack("<H", 0xB580) + encode_bl(0x007296, labels["patch_load_default_keymap"]) + struct.pack("<H", 0xBD01)
+    verify_and_patch(buf, 0x007294, "80b5 01f000fb 0178", h2, "load_default_keymap -> patch_load_default_keymap")
+
+    # Hook 3: 0x007514 load_keymap -> patch_load_keymap (pop {r1, pc} preserves r0!)
+    h3 = struct.pack("<H", 0xB580) + encode_bl(0x007516, labels["patch_load_keymap"]) + struct.pack("<H", 0xBD02)
+    verify_and_patch(buf, 0x007514, "feb5 01f0c0f9 0078", h3, "load_keymap -> patch_load_keymap")
+
+    # Hook 4: 0x00764E save_keymap -> patch_save_keymap
+    h4 = struct.pack("<H", 0xB580) + encode_bl(0x007650, labels["patch_save_keymap"]) + struct.pack("<H", 0xBD01)
+    verify_and_patch(buf, 0x00764E, "f8b5 01f023f9 0778", h4, "save_keymap -> patch_save_keymap")
+
+    # Hook 5a: 0x007884 set_keycode max layer 4 -> 10
+    verify_and_patch(buf, 0x007884, "0428", struct.pack("<H", 0x2800 | MAX_LAYER), "set_keycode: cmp r0, #10")
+
+    # Hook 5b: 0x007F20 & 0x007F38 HID keymap write max layer 4 -> 10
+    verify_and_patch(buf, 0x007F20, "0429", struct.pack("<H", 0x2900 | MAX_LAYER), "HID write check1: cmp r1, #10")
+    verify_and_patch(buf, 0x007F38, "0429", struct.pack("<H", 0x2900 | MAX_LAYER), "HID write check2: cmp r1, #10")
+
+    # Hook 5c: 0x007F60 HID keymap save trigger: bne 0x7f78 -> blt 0x7f78 (save on final packet for layer >= 3!)
+    verify_and_patch(buf, 0x007F60, "0ad1", bytes.fromhex("0adb"), "HID write save: blt 0x7f78 (layer >= 3 saves)")
+
+    # Hook 6: 0x00667C mark_key_pressed (Site A) -> patch_mark_key_pressed
+    h6 = struct.pack("<H", 0xB502) + encode_bl(0x00667E, labels["patch_mark_key_pressed"]) + struct.pack("<H", 0xBD02)
+    verify_and_patch(buf, 0x00667C, "02b4 8649 8200 1018", h6, "mark_key_pressed (Site A) -> PRESSED_MASK_NEW")
+
+    # Hook 7: 0x00663C release held keys on layer 1..10 (Site B inside handle_key_event)
+    # 0x00663c: ldr r0, [sp, #0x4] (0x9801)
+    # 0x00663e: bl patch_release_held_layers_1_to_10 (4 B)
+    # 0x006642: b 0x00667a (2 B)
+    h7 = struct.pack("<H", 0x9801) + encode_bl(0x00663E, labels["patch_release_held_layers_1_to_10"]) + encode_b(0x006642, 0x00667A)
+    verify_and_patch(buf, 0x00663C, "0126 3400 19e0 a000", h7, "release held layers (Site B) -> 1..10")
+
+    # Hook 8: 0x006960 & 0x006A14 release held keys on layer 1..10 (Site C inside 0x006942)
+    # At 0x006A14: b 0x006960 (2 B) + nop (2 B)
+    h8a = encode_b(0x006A14, 0x006960) + struct.pack("<H", 0xBF00)
+    verify_and_patch(buf, 0x006A14, "2c00 bde7", h8a, "Site C entry: b 0x006960")
+    # At 0x006960: ldr r0, [sp, #0x0] (0x9800); bl patch_release_held_layers_1_to_10; b 0x006998
+    h8b = struct.pack("<H", 0x9800) + encode_bl(0x006962, labels["patch_release_held_layers_1_to_10"]) + encode_b(0x006966, 0x006998)
+    verify_and_patch(buf, 0x006960, "a000 0019 4000 3018", h8b, "release held layers (Site C) -> 1..10")
+
+    # Hook 9: 0x0077DE scan_special_keys -> scan layers 0..2, 4..10 (skipping 3 TAP)
+    h9 = encode_bl(0x0077DE, labels["patch_check_scan_layer"]) + struct.pack("<H", 0x2E00 | NUM_LAYERS)
+    verify_and_patch(buf, 0x0077DE, "2e00 f6b2 032e", h9, "scan_special_keys: scan layers 0..10 (skip 3)")
+
+    # Hook 10a: 0x0080FC dispatch_special_key MO range guard: 0x10 -> 0x0B (layers 0..10 only)
+    verify_and_patch(buf, 0x0080FC, "102a", struct.pack("<H", 0x2A00 | NUM_LAYERS), "dispatch_special_key: MO guard 0..10")
+
+    # Hook 10b: 0x0081A6 dispatch_special_key extra -> Gamepad (0xA002) + TG(0..10) (0xA0D0..0xA0DA)
+    # Original 0x0081A6..0x0081B5 (16 B):
+    #   0x81a6: cmp r0, #2; bne 0x81b6; add r0, sp, #8; ldrb r0, [r0, #2]; cmp r0, #1; bne 0x81b6; bl 0xb144
+    # Replace with:
+    #   0x81a6: add r1, sp, #8       (0xA902)
+    #   0x81a8: ldrb r1, [r1, #2]    (0x7889)  ; r1 = pressed (0 or 1), r0 = keycode_lo
+    #   0x81aa: bl patch_special_extra (4 B: 0x81aa..0x81ad)
+    #   0x81ae: b 0x0081b6           (2 B)
+    #   0x81b0..0x81b5: nop * 3
+    h10b = (
+        struct.pack("<HH", 0xA902, 0x7889)
+        + encode_bl(0x0081AA, labels["patch_special_extra"])
+        + encode_b(0x0081AE, 0x0081B6)
+        + struct.pack("<HHH", 0xBF00, 0xBF00, 0xBF00)
+    )
+    verify_and_patch(buf, 0x0081A6, "0228 05d1 02a8 8078 0128 01d1 02f0c7ff", h10b, "dispatch_special_key: 0xA002 + TG 0xA0D0..0xA0DA")
+
+    # Hook 11: 0x007A6A Macro trigger layer bounds guard (macros valid for layers 0..6, safe no-op for 7..10)
+    # Original 0x007A6A..0x007A75 (12 B):
+    #   0x7a6a: 38b5 push {r3, r4, r5, lr}
+    #   0x7a6c: 1300 movs r3, r2
+    #   0x7a6e: 804c ldr r4, [pc, #0x200] ; =0x20002894
+    #   0x7a70: 2278 ldrb r2, [r4, #0]
+    #   0x7a72: 012a cmp r2, #1
+    #   0x7a74: 01d1 bne 0x7a7a
+    # Replaced with:
+    #   0x7a6a: 38b5 push {r3, r4, r5, lr}
+    #   0x7a6c: bl patch_macro_pre        ; sets r3=col, r4=0x20002894, r2=0(ok)/1(abort)
+    #   0x7a70: 002a cmp r2, #0
+    #   0x7a72: 02d0 beq 0x7a7a
+    #   0x7a74: 00bf nop                  ; falls through to 0x7a76: movs r0, #0; pop {r1,r4,r5,pc}
+    h11 = (
+        struct.pack("<H", 0xB538)
+        + encode_bl(0x007A6C, labels["patch_macro_pre"])
+        + struct.pack("<H", 0x2A00)
+        + encode_bcc("eq", 0x007A72, 0x007A7A)
+        + struct.pack("<H", 0xBF00)
+    )
+    verify_and_patch(buf, 0x007A6A, "38b5 1300 804c 2278 012a 01d1", h11, "trigger_macro: guard layer < 7")
+
+    # Hook 12: 0x00E2F8 led_render_effect -> patch_rgb_hook (7 creative RGB effects + auto-upgrade 6 solid primaries)
+    # Original 0x00E2F8..0x00E31B (36 B):
+    #   38b5 0400 2500 b635 2878 6978 8142 08d0 0128 04d0 0228 02d0 2000 fff754fd 2878 6870 2878
+    # Replaced with:
+    #   0x00e2f8: push {r3, r4, r5, lr}       (38b5)
+    #   0x00e2fa: movs r4, r0                 (0400)
+    #   0x00e2fc: bl   patch_rgb_hook         (4 B -> returns 0 if custom rendered, else effect_type)
+    #   0x00e300: cmp  r0, #0                 (0028)
+    #   0x00e302: bne  0x00e31c               (2 B -> falls into stock switch table untouched!)
+    #   0x00e304: pop  {r0, r4, r5, pc}       (31bd)
+    #   0x00e306..0x00e31b: nop * 11
+    h12 = (
+        struct.pack("<HH", 0xB538, 0x0004)
+        + encode_bl(0x00E2FC, labels["patch_rgb_hook"])
+        + struct.pack("<H", 0x2800)
+        + encode_bcc("ne", 0x00E302, 0x00E31C)
+        + struct.pack("<H", 0xBD31)
+        + struct.pack("<H", 0xBF00) * 11
+    )
+    verify_and_patch(
+        buf,
+        0x00E2F8,
+        "38b5 0400 2500 b635 2878 6978 8142 08d0 0128 04d0 0228 02d0 2000 fff754fd 2878 6870 2878",
+        h12,
+        "led_render_effect -> 7 creative RGB effects + auto-upgrade solid primaries",
+    )
+
+    # Hook 13: 0x00E536 led_frame_tick -> patch_led_frame_wrapper (global Row-0 11-layer indicator overlay)
+    h13 = encode_bl(0x00E536, labels["patch_led_frame_wrapper"])
+    verify_and_patch(
+        buf,
+        0x00E536,
+        "fff7dffe",
+        h13,
+        "led_frame_tick -> global Row-0 11-layer indicator (Esc=L0, 1..9=L1..L9, 0=L10)",
+    )
+
+    with open(OUT_BIN, "wb") as f:
+        f.write(buf)
+    out_sha = hashlib.sha256(buf).hexdigest()
+    print(f"\nSUCCESS: Wrote {OUT_BIN}")
+    print(f"  Size   : {len(buf)} bytes (0x{BASE_ADDR:06x}..0x{BASE_ADDR+len(buf)-1:06x}, fits cleanly in 128KB Flash <= 0x1FFFF)")
+    print(f"  SHA-256: {out_sha}")
+
+    # Sanity-check binary boundaries
+    assert BASE_ADDR + len(buf) <= 0x20000, "Output exceeds 128KB HT32F52352 Internal Flash!"
+    print("\n--- Disassembly Audit of 0x00E2F8 RGB Hook ---")
+    print(disasm_range(buf, 0x00E2F8, 0x00E32A, BASE_ADDR))
+
+
+if __name__ == "__main__":
+    main()
