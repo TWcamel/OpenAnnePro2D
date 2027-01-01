@@ -1,18 +1,20 @@
-# OpenAnnePro2D v6.1 — 11 層鍵位、板載巨集、互動 RGB 與藍芽自動休眠
+# OpenAnnePro2D v7.0 — 11 層鍵位、中斷驅動低功耗架構、板載巨集、互動 RGB 與藍芽自動休眠
 
 [![Target MCU](https://img.shields.io/badge/MCU-Holtek%20HT32F52352%20(Cortex--M0%2B)-blue)](#architecture--memory-map)
 [![USB ID](https://img.shields.io/badge/USB%20VID%3APID-3311%3Aa298-informational)](#quick-start-linux)
 [![Base Firmware](https://img.shields.io/badge/Base%20FW-HEXCORE%203.08-success)](#firmware-binaries)
-[![Emulator Tests](https://img.shields.io/badge/ARMv6--M%20Emu-63%2F63%20PASS-brightgreen)](#build--verify-from-source)
+[![Emulator Tests](https://img.shields.io/badge/ARMv6--M%20Emu-68%2F68%20PASS-brightgreen)](#build--verify-from-source)
+[![System Sim](https://img.shields.io/badge/Whole--System%20Sim-11%2F11%20PASS-brightgreen)](#build--verify-from-source)
 
-適用於 **HEXCORE AnnePro 2D（USB `3311:a298`，HT32F52352 ARM Cortex-M0+）**，以原廠 3.08 韌體為基底。v6 修正藍芽模式下開燈不睡或提早休眠的問題，並在 [Studio](#quick-start-linux) 新增秒數設定。v6.1 沿用相同的休眠行為，減少 RGB 繪圖的 CPU 工作。
+適用於 **HEXCORE AnnePro 2D（USB `3311:a298`，HT32F52352 ARM Cortex-M0+）**，以原廠 3.08 韌體為基底。v7.0 將全機重構為**中斷驅動按鍵掃描 + 按需周邊時鐘門控架構**，根除原廠長按按鍵 100% CPU 自旋、22 個周邊時鐘常開、I2C1 跨執行緒競態與 USB 列舉忙等，並保留完整原廠與 v6.1 功能：
 
-1. **藍芽開燈自動休眠**。可設定 **10～3600 秒**，空白或無效值預設 **60 秒**。升級保留有效的舊值，包括 600 秒。計時採用 RTOS 時鐘，與 RGB 幀率無關。[逆向分析與驗證](docs/ble_sleep.md) 記錄設定格式、休眠條件和測試範圍。
-2. **完整 `MO` + `TG` + `TAP` 滾鍵防誤觸雙功引擎（v5 修正 `TG` 回歸並涵蓋全 4 種旗標組合）**：徹底根除原廠 3.08 空白鍵雙功滾鍵誤觸 `FN2`／藍芽切機，並完整區分 `MO (0xA0C0..0xA0CA)`、`TG (0xA0D0..0xA0DA)` 與一般鍵／巨集：無論 `TG` 綁在純一般鍵 (`flags=0x00`)、與他層 `MO` 共位無 TAP (`flags=0x01`)、純 TAP 鍵 (`flags=0x02`) 或雙功 `TAP + TG` 鍵（如 `FN1 = TG(L4) + TAP Left`，`flags=0x03`），切換後放開按鍵**必定穩定鎖定目標層、絕不回彈**，且在 `TG` 層內長按 `MO` 放開會自動還原 `TG` 層、在 `MO` 內按 `TG` 放開 `MO` 亦不覆蓋 `TG` 層。
-3. **全 11 層板載巨集引擎 + 網頁巨集編輯器（11-Layer Onboard Macro Studio）**：逆向相容原廠 Hexcore Link Liana `0x30` 巨集協定並擴展至**全部 11 層（`0..10`）**；修復 Priority-6 空 Flash／未終止巨集死當、空層中止載入、`clearMacro` 即時還原鍵位與存鍵位自動重套巨集；`ap2d_studio.py` 提供即時錄製、組合鍵、文字轉巨集、時間軸編輯與 JSON 匯出入。
-4. **USB、BLE 5.0 與 RTOS 穩定性**。處理 USB 端點忙等、BLE 封包初始化、UART 傳輸、環形緩衝區、共用 Liana 傳送緩衝區及執行緒堆疊問題。
-5. **11 層板載鍵位架構 + 全域硬體頂排層級指示燈（Global Row-0 Layer HUD）**：`TOP + FN1..FN9 + TAP` 共 11 層，所有燈效常駐頂排層級燈（**Layer 0=`Esc`、1..9=`1..9`、10=`0`**）。
-6. **7 套 25 fps ARMv6-M 創意互動 RGB 燈效 + 零依賴 Web Studio (`ap2d_studio.py`)**：取代 6 組重複單色。v6 在建置時決定 RGB 接線對應，每次組裝 SPI 封包的模擬指令數由 5,520 降到 380。v6.1 改寫填色和單點寫入，純白靜態燈每輪更新的估計週期從原廠的 15,405 降到 1,094。[各燈效的量測結果](docs/ble_sleep.md#rgb-繪圖路徑)。
+1. **中斷驅動自適應掃描 + 按需時鐘門控（v7.0）**。靜止待機時 `SCTM0` 關閉並由行 EXTI 零耗電待命；按下後自動依模式切換 **USB 4 kHz / BLE 2 kHz** 採樣並以 `needs_tick` 完整維持雙功、TAP 與藍芽 3 秒長按；靜態亮燈待機常駐周邊時鐘由原廠 22 個降至 **7 個**（`AFIO/EXTI/USART1/GPIOA–D`），打字與長按 CPU 佔用由 100% 降至 **~2.0%–2.2%**，且待機首鍵延遲最差由原廠 1.39 ms 降至 **0.77 ms**。[三版本整機模擬數據與硬體限制](docs/ble_sleep.md#v70-全機時鐘門控與中斷驅動掃描)。
+2. **藍芽開燈自動休眠**。可設定 **10～3600 秒**，空白或無效值預設 **60 秒**。升級保留有效的舊值，包括 600 秒。計時採用 RTOS 時鐘，與 RGB 幀率無關。[逆向分析與驗證](docs/ble_sleep.md) 記錄設定格式、休眠條件和測試範圍。
+3. **完整 `MO` + `TG` + `TAP` 滾鍵防誤觸雙功引擎（v5 修正 `TG` 回歸並涵蓋全 4 種旗標組合）**：徹底根除原廠 3.08 空白鍵雙功滾鍵誤觸 `FN2`／藍芽切機，並完整區分 `MO (0xA0C0..0xA0CA)`、`TG (0xA0D0..0xA0DA)` 與一般鍵／巨集：無論 `TG` 綁在純一般鍵 (`flags=0x00`)、與他層 `MO` 共位無 TAP (`flags=0x01`)、純 TAP 鍵 (`flags=0x02`) 或雙功 `TAP + TG` 鍵（如 `FN1 = TG(L4) + TAP Left`，`flags=0x03`），切換後放開按鍵**必定穩定鎖定目標層、絕不回彈**，且在 `TG` 層內長按 `MO` 放開會自動還原 `TG` 層、在 `MO` 內按 `TG` 放開 `MO` 亦不覆蓋 `TG` 層。
+4. **全 11 層板載巨集引擎 + 網頁巨集編輯器（11-Layer Onboard Macro Studio）**：逆向相容原廠 Hexcore Link Liana `0x30` 巨集協定並擴展至**全部 11 層（`0..10`）**；修復 Priority-6 空 Flash／未終止巨集死當、空層中止載入、`clearMacro` 即時還原鍵位與存鍵位自動重套巨集；`ap2d_studio.py` 提供即時錄製、組合鍵、文字轉巨集、時間軸編輯與 JSON 匯出入。
+5. **USB、BLE 5.0 與 RTOS 穩定性**。處理 USB 端點與列舉忙等、BLE 封包初始化、UART 傳輸與佇列背壓、環形緩衝區、共用 Liana 傳送緩衝區、I2C1 跨執行緒所有權與執行緒堆疊問題。
+6. **11 層板載鍵位架構 + 全域硬體頂排層級指示燈（Global Row-0 Layer HUD）**：`TOP + FN1..FN9 + TAP` 共 11 層，所有燈效常駐頂排層級燈（**Layer 0=`Esc`、1..9=`1..9`、10=`0`**）。
+7. **7 套 25 fps ARMv6-M 創意互動 RGB 燈效 + 零依賴 Web Studio (`ap2d_studio.py`)**：取代 6 組重複單色。v6 在建置時決定 RGB 接線對應，每次組裝 SPI 封包的模擬指令數由 5,520 降到 380。v6.1 改寫填色和單點寫入，純白靜態燈每輪更新的估計週期從原廠的 15,405 降到 1,094。[各燈效的量測結果](docs/ble_sleep.md#rgb-繪圖路徑)。
 
 ![ARMv6-M Emulated RGB Effects and Global 11-Layer Row-0 Indicator](docs/rgb_effects_contact_sheet.png)
 > 上圖直接執行改造後韌體機器碼（讀取 HT32F52352 `0x20000530` 5×14 RGB Framebuffer）所擷取之 9 列 × 4 欄預覽：由左至右依序切換 **`Layer 0 (Esc)` → `Layer 1 (1)` → `Layer 4 (4)` → `Layer 10 (0)`**。
@@ -39,7 +41,7 @@
 | **12** | **跨層防卡鍵** | `TG(La) → TG(Lb)` 直接切層放鍵時 Site B (`0x00663A`) 跳過釋放舊層按鍵。 | **Site B 升級 (`0x00663A`)**：每次 key-up 掃描 11 層遮罩並避開 `layer == active_layer` 重複釋放。 |
 | **13** | **RGB 效能與幀率** | 實測 `SysTick = 100 Hz`、`Thread Animiate Driver = 50 Hz`，原分頻僅 6.25 fps 且首幀延遲。 | 全部 7 套創意燈效升級為奇數 tick **順滑 25 fps**（首幀 0 延遲）。v6.1 整個燈效執行緒估計佔 48 MHz CPU 的 **0.47%–0.86%**，已包含畫面比對與封包組裝。 |
 | **14** | **空白鍵雙功防誤觸** | 原廠 `Thread KeyMatrix (0x00A640..0x00A694)` 對同時具 `MO(FN)` 與 `TAP` 的雙功鍵（如空白鍵＝Tap `Space`/Hold `FN2`）**於按下第 0 ms 立即切換至 `FN2`**，高速打字滾鍵（如 `Space↓→W↓→Space↑→W↑` 或 `Space↓→1↓→Space↑`）必然誤觸 `FN2+W`/`FN2+1` 並吞掉空白鍵；且每 10.9 分鐘發生 16-bit SysTick 溢位。 | **Hooks 31a–31d (`0x00A63C`, `0x00670E`, `0x0065A8`, `0x0068DC`, `0x0069D2`)**：全新 **QMK 等級 Rollover-Safe Dual-Role 狀態機 (`0x20001440`)**——延遲切層、4 事件 FIFO 緩衝、精準區分快速滾鍵／巢狀滾鍵／前字尾釋放 vs 刻意長按 (`>= tap_term`) 與 Permissive Hold 組合鍵 (`>= max(80ms, tap_term/2)`)、同步保護藍芽鍵 `1..4`、修正 `uxth` 16-bit 溢位、並保留 `TG` 層狀態。 |
-| **15** | **矩陣掃描串擾與 TAP 吞鍵** | `0x007152` 先拉高新欄才拉低舊欄（Make-Before-Break）且 0 ns 穩定時間；`0x007DC8` TAP 脈寬高達 50 ms，快速連打雙空白會因 `tap_busy==1` 被靜默丟棄。 | **Hooks 32–33 (`0x007152`, `0x007DC8`)**：改為標準 **Break-Before-Make**（先拉低前欄＋80 ns 放電→拉高當前欄＋170 ns 穩定→掃描）＋TAP 脈寬縮減至 **12 ms**（4.2× 更快回復）。 |
+| **15** | **矩陣掃描串擾與 TAP 吞鍵** | 原廠 `0x007152` 先拉高新欄才拉低舊欄（Make-Before-Break）且按住任何鍵都在 `Thread KeyMatrix (0x00A792)` 100% CPU 自旋；`0x007DC8` TAP 脈寬高達 50 ms。 | **v7.0 `emit_matrix` (`0x004074/A260/713E/A794/A43E/F3F8/F444`) + Hook 33 (`0x007DC8`)**：中斷驅動 Break-Before-Make（~1.5 µs 放電穩定）、自適應 **USB 4 kHz / BLE 2 kHz** `SCTM0` 採樣、PRIMASK 原子 28 B 快照、16-bit tick、`KeyMatrix` 優先權升級 `1→4` 並延遲還原 EXTI（消除深睡喚醒 UART 搶佔尾延遲與中止休眠 EXTI 風暴）＋TAP 脈寬 **12 ms**。 |
 | **16** | **11 層巨集與 Prio-6 死當修復** | 原廠巨集僅載入 Layers `0..4`，任一空層 (`0xFF`) 在 `0x0079E8` 直接中止載入其餘層；`Thread Macro Driver (0x007AFE/0x007B12)` 遇空 Flash `0xFF` 或未終止巨集會漏跳出迴圈於 **Priority 6 永久死鎖整顆鍵盤**；清除巨集未即時還原鍵位；存鍵位會覆蓋 RAM 中的巨集碼。 | **Hooks 11, 34–37**：擴充至**全 11 層 (`0..6 @ 0x20100..0x207FF`、`7..10 @ 0x20C00..0x20FFF`，完全不碰 `0x20800` 偏移表)**、修復空層中止與 Priority-6 死鎖、`clearMacro` 即時重載原鍵位、存鍵位自動重套巨集。 |
 | **17** | **`TG` 雙功與多層共位修復** | v4 重構 `handle_fn_key` 僅以高字節 `0xA0` 判定，誤把 `TG(L4)` + `TAP Left` (`flags=0x03`) 當作 `MO` 在放鍵時還原舊層，並漏處理無 TAP 的 `flags=0x01` `TG` 鍵與同位置一般鍵。 | **v5 `patch_classify_layer_kc` + `patch_handle_fn_key` (`0x00670E`)**：嚴格區分 `MO`/`TG`/`OTHER` 三類鍵碼；`TG` 放鍵絕不回彈、無 TAP `TG` 0 ms 即時切換、保留雙功/純 `MO` 巢狀互動，58 項模擬含真實鍵盤設定全數驗證。 |
 | **18** | **Idle** | 原廠空轉並以軟體除法算時間。 | Hook 38 改用無號時間差與 `WFI`。等待 BLE 回覆期間避免重複送出休眠事件。 |
@@ -51,8 +53,23 @@
 | **24** | **RGB 更新** | v5 雜湊會漏掉相距 128 B 的相同位元變化。 | Hook 41c 直接比較 210 B 畫面，遇到差異就更新。靜態畫面每 50 幀重新整理一次。 |
 | **25** | **鎖定鍵** | 原廠 Caps Lock 可永遠阻止休眠，還會讓電量和配對燈的倒數停止。Num Lock 或 Scroll Lock 也會讓已關閉的 RGB 電源重新開啟。 | Hook 49 讓限時提示燈優先顯示，只為實際可見的指示燈供電。 |
 | **26** | **RGB 封包** | 原廠每幀逐格計算 70 個來源位址並複製色彩。 | Hook 50 利用原廠接線表產生對齊的複製指令。測試逐一比對 213 組完整 SPI 封包。 |
-| **27** | **韌體辨識** | 原廠與修改版都回報 3.08。 | Hook 51 只在收到 Studio 附加的查詢碼時回覆版本標記。v6.1 另可回覆次版號，v6 版 Studio 仍可照常讀取。 |
+| **27** | **韌體辨識** | 原廠與修改版都回報 3.08。 | Hook 51 只在收到 Studio 附加的查詢碼時回覆版本標記。`AP2V` 回覆 **`v7.0`**（`41 50 32 44 07 00`），舊版 `AP2D` 查詢維持相容回覆。 |
 | **28** | **RGB 繪圖** | 原廠填滿一個顏色要呼叫 70 次單點函式，每點再以 `memcpy` 複製 3 個位元組。 | Hook 52 一次寫入 4 個像素，整面填色從 4,445 降到 47 條指令。Hook 53 直接寫入三個色彩通道，單點從 48 降到 23 條。 |
+| **29** | **全機周邊時鐘門控** | 原廠開機啟用 22 個周邊時鐘（含 6 個完全無使用者的 UART0/1、USART0、I2C0、GPTM0/1）且 WFI 時 Flash/SRAM/PDMA/SPI/I2C/BFTM/ADC/BKPREN 全部常開。 | **Hooks 57–62、65a–65c**：開機移除 6 個無用周邊；`patch_idle_clocks` 嚴格遵循 HT32F52352 手冊 §5.3.1 僅關閉閒置周邊與 `FMCEN`/`SRAMEN`/`PDMAEN`（維持 `BMEN`/`APBEN` 常開）；SPI0/SPI1/I2C1/BFTM/ADC/PDMA 與所有 `RTC/PWRCU`（`0x12624`/`0x12694`/`0x0DA0E`）皆按需開啟＋`DSB`，靜態待機降至 **7 個常開時鐘**。 |
+| **30** | **BLE 佇列背壓與上傳保護** | 原廠 `0x00CF16` 在 BLE UART 環形緩衝滿時直接靜默丟棄封包；藍芽設定分片傳輸空檔可能提早送出深睡要求。 | **Hooks 63–64 (`0x00CF16`, `0x00C100`)**：佇列滿時以 `osDelay(1)` 重試（最長 500 ms 安全上限，逾時明確回傳 0）；`HOST_ACTIVE`/`HOST_TICK` 記錄 BLE 主機（`src=2`）設定封包維持 500 ms 窗口，冷開機零延遲且防 16-bit 回捲誤觸。 |
+| **31** | **I2C1 / IMU 跨執行緒競態與 USB 列舉忙等** | Keyboard (Prio 9) 或 `cmd 0x50` (Prio 5) 搶佔 GamePad (Prio 4) 操作 LIS2DH 會破壞共用 `i2c_ctx` 造成 `0x00B266` 死鎖或漏電；USB `0x00F170` 500 ms 延遲以 48 MHz 自旋且 16-bit 回捲會卡死。 | **Hooks 40b–40e (`0x00B4DC/B4E4/B5D2/B5E4`) + `0x00F170`**：以三態 `IMU_AWAKE`（`0=關 / 1=GamePad / 2=Protocol`）與原子 `IMU_XYZ_CACHE` 消除所有 I2C1 競態與重複關閉漏電；`0x00F170` 改接 `osDelay` 讓 USB 列舉期間可進入 WFI。 |
+
+### v7.0 Whole-System Simulation Summary (`tools/verify_system.py --report`)
+
+以下數據由 [tools/system_sim.py](tools/system_sim.py) 與 [tools/verify_system.py](tools/verify_system.py) 在完整 HT32F52352 + RTOS + 矩陣 + BLE UART + SPI Flash + AW20216 + LIS2DH + USB PHY 模擬環境中量測同一組工作負載所得。估計電流依規格書典型值換算（48 MHz Run 10.1–20 mA、Sleep 2–12 mA、DeepSleep1 34 µA，周邊時鐘等權重假設），不含 RGB LED 與藍芽晶片耗電，實機續航仍須以電流表驗證。
+
+| 場景 / 指標 | Stock 3.08 | v6.1 | **v7.0** |
+| :--- | ---: | ---: | ---: |
+| 單鍵長按 — CPU 執行率 / 周邊時鐘 / 估計 MCU mA | 100.00% / 22.0 / 17.4 mA | 100.00% / 21.0 / 17.0 mA | **2.03% / 8.0 / 4.8 mA** |
+| 10 鍵/秒打字 — CPU 執行率 / 周邊時鐘 / 估計 MCU mA | 100.00% / 22.0 / 17.4 mA | 60.56% / 21.0 / 13.9 mA | **2.15% / 7.6 / 4.7 mA** |
+| 靜態亮燈待機 — CPU 執行率 / 周邊時鐘 / 估計 MCU mA | 100.00% / 22.0 / 17.4 mA | 0.37% / 21.0 / 9.0 mA | **0.36% / 7.0 / 4.4 mA** |
+| 待機首鍵延遲（平均 / 最差） | 0.43 ms / 1.39 ms | 0.45 ms / 0.61 ms | **0.43 ms / 0.77 ms** |
+| 按住他鍵時新鍵延遲（平均 / 最差） | 0.45 ms / 0.65 ms | 0.48 ms / 1.26 ms | **0.53 ms / 0.78 ms** |
 
 ---
 
@@ -97,7 +114,7 @@
 
 ## Quick Start (Linux)
 
-本工具 (`ap2d_studio.py`) 僅使用 **Python 3 標準函式庫（零第三方相依）**，直接透過 Linux `/dev/hidraw*` 與鍵盤 Liana USB HID 協定通訊。使用 v6.1 壓縮包時，解壓縮後進入專案資料夾，略過下面的 Git 下載步驟。已刷 v6.1 可以直接從第 3 步開始。
+本工具 (`ap2d_studio.py`) 僅使用 **Python 3 標準函式庫（零第三方相依）**，直接透過 Linux `/dev/hidraw*` 與鍵盤 Liana USB HID 協定通訊。使用 v7.0 壓縮包時，解壓縮後進入專案資料夾，略過下面的 Git 下載步驟。已刷 v7.0 可以直接從第 3 步開始。
 
 ```bash
 git clone https://github.com/TWcamel/OpenAnnePro2D.git
@@ -107,14 +124,14 @@ cd OpenAnnePro2D
 sudo cp 70-annepro2d.rules /etc/udev/rules.d/70-annepro2d.rules
 sudo udevadm control --reload-rules && sudo udevadm trigger
 
-# 2. 偵測鍵盤、備份鍵位與巨集、燒錄 v6.1。已使用 11 層韌體時備份 11 層，原廠韌體請改用 -n 5
+# 2. 偵測鍵盤、備份鍵位與巨集、燒錄 v7.0。已使用 11 層韌體時備份 11 層，原廠韌體請改用 -n 5
 python3 ap2d_studio.py info
 python3 ap2d_studio.py backup-keymap -n 11 -o my_keymap_backup.json
 python3 ap2d_studio.py read-macros -o my_macros_backup.json
 python3 ap2d_studio.py flash
-# 等待鍵盤重新連線，確認顯示 v6.1 confirmed 與原有秒數
+# 等待鍵盤重新連線，確認顯示 v7.0 confirmed 與原有秒數
 python3 ap2d_studio.py info
-# 選用，這會替換原有燈效清單。只更新休眠功能可略過。
+# 選用，這會替換原有燈效清單。只更新休眠與功耗架構可略過。
 # python3 ap2d_studio.py install-lights
 
 # 3. 開啟視覺化 11 層改鍵、板載巨集編輯器與 RGB 燈效模擬器（http://127.0.0.1:8765/）
@@ -134,7 +151,7 @@ python3 ap2d_studio.py ble-sleep       # 讀取目前秒數
 python3 ap2d_studio.py ble-sleep 30    # 設成 30 秒並讀回
 ```
 
-**需使用 v6 以上韌體才有新的計時行為。** 舊韌體也能回覆秒數。Studio 會另外顯示「v6.1 已確認」、「v6 已確認」或升級提示。切換至藍芽並拔除 USB 後才開始計時。按鍵和喚醒會重新起算，巨集播放、手把模式、藍芽配對與電量提示期間暫停。Caps Lock、Num Lock 和 Scroll Lock 不會阻止休眠。到期後，鍵盤會等待其他休眠條件和藍芽控制器確認，接著熄燈進入 DeepSleep1。RGB 已關閉時直接走原有快速休眠流程。USB 供電時不進入此模式。
+**需使用 v6 以上韌體才有新的計時行為。** 舊韌體也能回覆秒數。Studio 會另外顯示「v7.0 已確認」、「v6.1 已確認」、「v6 已確認」或升級提示。切換至藍芽並拔除 USB 後才開始計時。按鍵和喚醒會重新起算，巨集播放、手把模式、藍芽配對與電量提示期間暫停。Caps Lock、Num Lock 和 Scroll Lock 不會阻止休眠。到期後，鍵盤會等待其他休眠條件和藍芽控制器確認，接著熄燈進入 DeepSleep1。RGB 已關閉時直接走原有快速休眠流程。USB 供電時不進入此模式。
 
 **還原原廠 3.08**。藍牙開關切 OFF，按住 `Esc` 重插 USB，執行 `python3 ap2d_studio.py flash --stock`。
 
@@ -147,8 +164,8 @@ Target Hardware: **Holtek HT32F52352** (ARMv6-M Cortex-M0+, 128 KB Internal Flas
 | Memory Region | Address Range | Size | Purpose |
 | :--- | :--- | :---: | :--- |
 | **IAP Bootloader** | `0x00000000 – 0x00003DFF` | 15.5 KB | **Untouched** (hardware recovery always available via holding `Esc`) |
-| **Stock 3.08 App** | `0x00004000 – 0x00013A73` | 64,116 B | 592 bytes changed in the stock region |
-| **Patch Code Cave** | `0x00014000 – 0x0001655B` | 9,564 B | v6.1 code and literals, 39,588 B free |
+| **Stock 3.08 App** | `0x00004000 – 0x00013A73` | 64,116 B | 697 bytes changed in the stock region |
+| **Patch Code Cave** | `0x00014000 – 0x00016E3F` | 11,840 B | v7.0 code and literals, 37,312 B free |
 | **Idle stack** | `0x20000010 – 0x2000010F` | 256 B | Former Misc stack, original Idle TCB retained |
 | **Previous RGB frame** | `0x200007AC – 0x2000087D` | 210 B | Former Animate stack, exact SPI0 frame comparison |
 | **11-Layer `pressed_mask`** | `0x200012A8 – 0x20001315` | 110 B | Relocated into freed old keymap `.bss` |
@@ -157,6 +174,7 @@ Target Hardware: **Holtek HT32F52352** (ARMv6-M Cortex-M0+, 128 KB Internal Flas
 | **`SYS_PATCH_FLAGS`** | `0x20001438 – 0x2000143B` | 4 B | EP2 recovery, overlay tracking, atomic TX lock and BLE sleep in progress |
 | **`DUAL_ROLE_STATE`** | `0x20001440 – 0x2000145B` | 28 B | Rollover-safe `TAP + MO/TG` state machine + 4-event FIFO + pure-`MO` layer memory |
 | **`PWR_STATE`** | `0x20001460 – 0x2000146F` | 16 B | Frame cache flags, USB clock gate, pause flag, last activity and timeout (32-bit ticks) |
+| **`MATRIX_STATE` / `HOST` / `IMU`** | `0x20001470 – 0x200014C1` | 82 B | `MATRIX_STATE` (42 B), `HOST_TICK`/`HOST_ACTIVE`/`IMU_AWAKE` (4 B), atomic `MATRIX_SNAP` (28 B), `IMU_XYZ_CACHE` (6 B); 72 B spare `.bss` free |
 | **Expanded RTOS Stacks** | `0x20002A20 – 0x200031FF` | 2,016 B | `Keyboard 448 B` · `Protocl 448 B` · `Tap 416 B` · `Animate 384 B` · `Misc 320 B` |
 | **MSP Boot & ISR Stack** | `0x20003200 – 0x20003417` | 536 B | Pure interrupt/boot stack (deepest ISR 152 B; triple-nested 384 B) |
 | **Keil Heap** | `0x20003418 – 0x20003A17` | 1,536 B | Stock dynamic heap (100% untouched) |
@@ -171,26 +189,27 @@ Target Hardware: **Holtek HT32F52352** (ARMv6-M Cortex-M0+, 128 KB Internal Flas
 ## Build & Verify from Source
 
 ```bash
-# 1. 從原廠 3.08 決定性重建 v6.1 整合韌體
+# 1. 從原廠 3.08 決定性重建 v7.0 整合韌體
 python3 patch_ap2d_11layers.py
 
-# 2. 執行 63 項 ARMv6-M 韌體模擬，包含全部 3,591 個合法秒數
+# 2. 執行 68 項 ARMv6-M 韌體模擬，包含全部 3,591 個合法秒數、矩陣採樣與時鐘門控
 python3 verify_patch_emu.py
 
 # 3. 離線測試 Studio 的裝置命令、HTTP API 和 CLI
 python3 -m unittest -v
 
-# 4. 選用，以獨立的 Unicorn 模擬器重現原廠錯誤，驗證休眠計時與全部 27 種燈效編號
+# 4. 選用，以獨立的 Unicorn 模擬器驗證休眠計時、27 種燈效與完整 11 項整機模擬
 uv run tools/verify_unicorn.py
-# 估計各燈效的 CPU 週期
-uv run tools/verify_unicorn.py --bench
+uv run tools/verify_system.py
+# 輸出原廠 3.08 與 v7.0 整機效能比較報告
+uv run tools/verify_system.py --report
 ```
 
 ### Firmware Binaries
 | File | Size | SHA-256 |
 | :--- | :---: | :--- |
 | `firmware/stock/annepro2_discovery_KEY_APP.bin` (Stock 3.08) | `64,116 B` | `ab7a91fe4150b18face32df40cb122b8fa95e4821ebeac63927b60ca6f69f7c1` |
-| `annepro2_discovery_KEY_APP_3.08_11layers.bin` (v6.1) | `75,100 B` | `0bcf8e39d96c3945951ab5e82ef21738bff4c2434b35fe029064d19c68120679` |
+| `annepro2_discovery_KEY_APP_3.08_11layers.bin` (v7.0) | `77,376 B` | `ff41f590029d50c378520c422a94c294e0911452cfcfe2942949543b05591ceb` |
 
 ---
 

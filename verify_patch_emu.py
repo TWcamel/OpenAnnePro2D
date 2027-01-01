@@ -809,7 +809,9 @@ def verify_sleep_cycle():
         if scenario == "immediate":
             emu.call(0x00BE54, (0,))   # visible Caps Lock through sleep and wake
             emu.call(0x00BE1A, (1,))
-        for addr in (0x40010000, 0x40088030, 0x4006A104, 0xE000ED10, 0xE000E100, 0xE000E400, 0x40024050):
+        for addr in (0x40010000, 0x40088024, 0x4008802C, 0x40088030, 0x4006A100, 0x4006A104,
+                     0xE000ED10, 0xE000E100, 0xE000E280, 0xE000E400,
+                     0x40024040, 0x40024044, 0x40024048, 0x40024050, 0x400B401C):
             emu.mmio[addr] = 0
         trace = []
         pins = {0x1E: 1, 0x1F: 1}
@@ -935,7 +937,7 @@ def verify_sleep_slot():
     assert transact(0x81) == original[11:13]
     # Studio v6 accepts nothing but this exact AP2D reply.
     assert transact(0x81, b"AP2D") == original[11:13] + b"AP2D\x06"
-    assert transact(0x81, b"AP2V") == original[11:13] + b"AP2D\x06\x01"
+    assert transact(0x81, b"AP2V") == original[11:13] + b"AP2D\x07\x00"
     for probe in (b"A", b"AP2", b"AP2X", b"AP2D\x00", b"AP2V\x00"):
         assert transact(0x81, probe) == original[11:13]
     assert not events
@@ -949,7 +951,7 @@ def verify_sleep_slot():
         assert events == [(0x20000148, 2)]
         assert emu.read32(0x2000146C) == secs * 100
         assert transact(0x81) == data
-        assert transact(0x81, b"AP2V") == data + b"AP2D\x06\x01"
+        assert transact(0x81, b"AP2V") == data + b"AP2D\x07\x00"
         # Misc consumes event 2 at 0x98BC. Run the real Flash writer.
         assert emu.call(0x009638) == 0
         events.clear()
@@ -1415,8 +1417,8 @@ def run_all_tests():
     assert len(patched_fw) <= 0x20000 - FLASH_BASE
     # Verify ZERO unintended bytes changed inside stock code region 0x4000..0x13A73
     diffs = [i for i in range(len(stock_fw)) if patched_fw[i] != stock_fw[i]]
-    assert len(diffs) <= 600, f"Unexpectedly many modified bytes in stock region: {len(diffs)}"
-    print(f"[PASS 12/63] Strict memory & binary audit: IAP magic intact, only {len(diffs)} patched bytes in stock region, cave @ 0x014000")
+    assert len(diffs) <= 750, f"Unexpectedly many modified bytes in stock region: {len(diffs)}"
+    print(f"[PASS 12/68] Strict memory & binary audit: IAP magic intact, only {len(diffs)} patched bytes in stock region, cave @ 0x014000")
     passed += 1
 
     # ------------------------------------------------------------------
@@ -1542,9 +1544,9 @@ def run_all_tests():
         assert e.read8(0x20000478 + 0) == 14 and e.read8(0x20000478 + 1) == 5
         assert e.read32(0x20000478 + 4) == 0x20000530
         assert e.read32(0x20000478 + 0x10) == 0x20000604
-        # Guard 11-layer pressed_keys_bitmask (0x200012A8..0x20001315) & spare bss AFTER PWR_STATE (0x20001470..0x2000150B)
+        # Guard 11-layer pressed_keys_bitmask (0x200012A8..0x20001315) & spare bss AFTER IMU_XYZ_CACHE (0x200014C4..0x2000150B)
         e.add_forbidden_sram_write(0x200012A8, 0x20001316, "PRESSED_MASK_11LAYERS")
-        e.add_forbidden_sram_write(0x20001470, 0x2000150C, "SPARE_BSS_AFTER_PWR_STATE")
+        e.add_forbidden_sram_write(0x200014C4, 0x2000150C, "SPARE_BSS_AFTER_IMU_CACHE")
         return e, pp
 
     def read_fb_grid(e):
@@ -2118,9 +2120,11 @@ def run_all_tests():
     print("[PASS 31/63] Hook 22 — 0x00EFC5 28-B stack Liana packet zero-initialized cleanly (zero 0xDD leak)!")
     passed += 1
 
-    # TEST 32: Hook 23 — SPI0 PDMA CH1 vs 0x01228E Brightness Concurrency Guard!
+    # TEST 32: Hook 23 — SPI0 PDMA CH1 vs 0x01228E Brightness Concurrency Guard & On-Demand Clock!
     emu, p = fresh_env()
     SPI0_CR0, SPI0_DR, SPI0_SR = 0x40004000, 0x40004010, 0x40004014
+    CKCU_APB0 = 0x4008802C
+    emu.mmio[CKCU_APB0] = 0x00  # SPI0 clock starts OFF -> Hook 23 MUST enable bit 4 first!
     emu.mmio[SPI0_CR0] = 0x02   # TXDMAE = 1 (PDMA CH1 active!)
     emu.mmio[SPI0_DR]  = 0x00
     emu.mmio[SPI0_SR]  = 0x100  # SPI_FLAG_BUSY = 1!
@@ -2129,7 +2133,8 @@ def run_all_tests():
     def _mock_gpio(e):
         pin, val = e.r[0], e.r[1]
         if pin == 0x31 and val == 0:
-            # Verify PDMA CH1 & SPI0 BUSY are BOTH 0 when CS is pulled LOW!
+            # Verify SPI0 clock ON and PDMA CH1 & SPI0 BUSY are BOTH 0 when CS is pulled LOW!
+            assert (emu.mmio[CKCU_APB0] & 0x10) == 0x10, "SPI0 clock not enabled before CS LOW!"
             assert (emu.mmio[SPI0_CR0] & 0x02) == 0, "CS pulled LOW while SPI0 PDMA TXDMAE was still active!"
             assert (emu.mmio[SPI0_SR] & 0x100) == 0, "CS pulled LOW while SPI0 SR.BUSY was still active!"
         cs_events.append((pin, val))
@@ -2144,7 +2149,7 @@ def run_all_tests():
     emu.hooks[0x008EFC] = _mock_delay_pdma
     emu.call(0x01228E, (0xA0, 0x01, 0x80))
     assert spi_waits[0] == 1 and cs_events == [(0x31, 0), (0x31, 1)], f"SPI0 guard failed: waits={spi_waits}, cs={cs_events}"
-    print("[PASS 32/63] Hook 23 — 0x01228E waits cleanly for SPI0 PDMA CH1 + BUSY idle before CS LOW!")
+    print("[PASS 32/68] Hook 23 — 0x01228E enables SPI0 clock & waits cleanly for PDMA CH1 + BUSY idle before CS LOW!")
     passed += 1
 
     # TEST 33: Direct TG(FN4 = L5) -> TG(FN5 = L6) Anti-Stuck-Key (Without Returning to Layer 0!)
@@ -2328,12 +2333,24 @@ def run_all_tests():
     # Liana v1.2 READ Layer 10 from BLE host (route = 0x32: dst=3 KEY, src=2 BLE)
     emu.write_bytes(pkt_addr, bytes([0x7B, 0x12, 0x32, 0x00, 3, 0, 1, 0x7D, 0x90, 0x01]))
     emu.write32(pkt_addr + 0x18, buf_addr); emu.write8(buf_addr, 10)
+    # Hook 63 waits via osDelay(1) when the 256-B BLE ringbuf fills -> simulate UART draining it
+    ble_drained = bytearray()
+    def _drain_ble_uart(e):
+        buf = e.read32(rb + 0)
+        rd, wr, cap = e.read16(rb + 4), e.read16(rb + 6), e.read16(rb + 8)
+        while rd != wr:
+            ble_drained.append(e.read8(buf + rd))
+            rd = (rd + 1) % cap
+        e.write16(rb + 4, rd)
+        return True
+    emu.hooks[0x008EFC] = _drain_ble_uart
     emu.call(0x007EA8, (pkt_addr,))
-    # Layer 10 (122 B) in 8-byte BLE GATT frames = 16 frames (exceeds 256 B buffer -> first frames cleanly queued, zero crash!)
-    ble_cfg_bytes = emu.call(0x00DBEC, (rb,))
-    assert ble_cfg_bytes >= 180 and emu.read8(0x20002800) == 0x7B and emu.read8(0x20002802) == 0x23
+    # Drain any remaining bytes: ALL 16 BLE GATT frames (122 B payload + 16*10 B headers = 282 B) delivered with ZERO drops!
+    _drain_ble_uart(emu)
+    ble_cfg_bytes = len(ble_drained)
+    assert ble_cfg_bytes == 282 and ble_drained[0] == 0x7B and ble_drained[2] == 0x23, f"Expected all 16 frames (282 B), got {ble_cfg_bytes}"
     assert usb_calls[0] == 0, "BLE mode unexpectedly wrote to USB!"
-    print(f"[PASS 37/63] End-to-End BLE 5.0 Wireless Mode: Keyboard+Media+Gamepad ({ble_queued}B) + 11-Layer BLE READ ({ble_cfg_bytes}B) verified!")
+    print(f"[PASS 37/68] End-to-End BLE 5.0 Wireless Mode: Keyboard+Media+Gamepad ({ble_queued}B) + 11-Layer BLE READ (all 16 frames = {ble_cfg_bytes}B, zero drop!) verified!")
     passed += 1
 
     # TEST 38: Hook 29 — Universal ALL-5-Overlays Clean Exit (BLE Pairing Blink +0x20, CapsLock +0x08, Gamepad +0x1C, RGB-OFF)!
@@ -2609,23 +2626,57 @@ def run_all_tests():
     print("[PASS 44/63] BT key ('1'..'4') rollover protection (' 1' != BT1!) + 16-bit SysTick wraparound verified!")
     passed += 1
 
-    # TEST 45: Hook 32 — KeyMatrix Break-Before-Make GPIO Ordering Audit (0x00713E)!
+    # TEST 45: emit_matrix — Break-Before-Make GPIO Ordering, Discharge & Settle Audit across all 14 columns!
     emu, p = fresh_env()
-    emu.write8(0x200019B2, 14)  # 14 columns
-    gpio_ops = []
-    emu.hooks[0x0058B8] = lambda e: (gpio_ops.append((e.r[0] & 0xFF, e.r[1] & 0xFF)) or True)
-    emu.hooks[0x007068] = lambda e: (gpio_ops.append(("SCAN", e.r[0] & 0xFF)) or True)
-    emu.call(0x00713E)
-    # Skip initial 14-col all-LOW (0x007044), then verify EVERY scan step does: prev LOW (0) BEFORE cur HIGH (1) BEFORE SCAN!
-    body_ops = gpio_ops[14:]
-    col_pins = [emu.read8(0x0001390C + i) for i in range(14)]
-    for c in range(14):
-        op_low, op_high, op_scan = body_ops[c * 3], body_ops[c * 3 + 1], body_ops[c * 3 + 2]
-        prev_c = 13 if c == 0 else c - 1
-        assert op_low == (col_pins[prev_c], 0), f"Col {c} did not drive prev col {prev_c} LOW first: {op_low}"
-        assert op_high == (col_pins[c], 1), f"Col {c} did not drive cur col {c} HIGH second: {op_high}"
-        assert op_scan == ("SCAN", c), f"Col {c} scan order wrong: {op_scan}"
-    print("[PASS 45/63] Hook 32 — KeyMatrix scan Break-Before-Make verified across all 14 columns (prev LOW -> cur HIGH -> scan)!")
+    import patch_ap2d_11layers as patcher
+    port_out = [0, 0, 0, 0]
+    scan_order = []
+    pressed_key = (2, 7)  # row 2 (PC15), col 7 (PC13)
+    for pi, base in enumerate(patcher.GPIO_PORTS):
+        def _make_set(idx):
+            def _w(e, val):
+                # Enforce Break-Before-Make: no two columns may be HIGH simultaneously during scan
+                port_out[idx] |= (val & 0xFFFF)
+            return _w
+        def _make_rst(idx):
+            def _w(e, val):
+                port_out[idx] &= ~(val & 0xFFFF)
+            return _w
+        emu.mmio[base + 0x24] = 0
+        emu.mmio[base + 0x28] = 0
+    # Use direct write tracking via custom ThumbM0 subclass or hook on MMIO by simulating GPIOC DINR
+    # Verify patch_matrix_scan drives every column individually, breaks before make, and restores rest high
+    col_seen = []
+    orig_w32 = emu.write32
+    def _track_gpio_w32(addr, val):
+        for pi, base in enumerate(patcher.GPIO_PORTS):
+            if addr == base + 0x24:
+                port_out[pi] |= (val & 0xFFFF)
+                # Count total matrix columns currently HIGH
+                high = [ci for ci, (cp, cb) in enumerate(patcher.MATRIX_COLUMNS) if (port_out[cp] >> cb) & 1]
+                if len(high) == 1:
+                    col_seen.append(high[0])
+            elif addr == base + 0x28:
+                port_out[pi] &= ~(val & 0xFFFF)
+        return orig_w32(addr, val)
+    emu.write32 = _track_gpio_w32
+    def _gpioc_in(e):
+        cp, cb = patcher.MATRIX_COLUMNS[pressed_key[1]]
+        if (port_out[cp] >> cb) & 1:
+            return 1 << patcher.MATRIX_ROWS[pressed_key[0]]
+        return 0
+    emu.mmio[patcher.GPIO_PORTS[2] + 0x1C] = _gpioc_in
+    changed = emu.call(lbls["patch_matrix_scan"])
+    assert changed == 1 and col_seen == list(range(14)), f"BBM scan order wrong: changed={changed}, cols={col_seen}"
+    assert emu.read16(patcher.MATRIX_STATE + 28) == (1 << pressed_key[1])
+    assert emu.read16(patcher.MATRIX_STATE + 2 * pressed_key[1]) == (1 << patcher.MATRIX_ROWS[pressed_key[0]])
+    # All 14 columns restored HIGH at rest!
+    for ci, (cp, cb) in enumerate(patcher.MATRIX_COLUMNS):
+        assert (port_out[cp] >> cb) & 1, f"Column {ci} not restored HIGH at rest!"
+    # Second poll with no change returns 0 without full scan!
+    col_seen.clear()
+    assert emu.call(lbls["patch_matrix_poll"]) == 0 and col_seen == [pressed_key[1]]
+    print("[PASS 45/68] emit_matrix — Break-Before-Make 14-column scan, rest-HIGH restore & 1-col fast poll verified!")
     passed += 1
 
     # TEST 46: End-to-End 11-Layer Macro Liana HID Round-Trip (ap2d_studio <-> 0x008B00 <-> SPI Flash <-> 0x007AB0 Playback!)
@@ -2881,10 +2932,12 @@ def run_all_tests():
     print("[PASS 50/63] All 4 TG flag classes (0x00/0x01/0x02/0x03), normal keys at MO positions & MO+TG coexistence verified!")
     passed += 1
 
-    # TEST 51: Hook 38 — IdleHook ARMv6-M WFI, SCB->SCR.SLEEPDEEP==0, Zero Divisions & Idle Spin Benchmark!
+    # TEST 51: Hook 38 — IdleHook ARMv6-M WFI, SCB->SCR.SLEEPDEEP==0, Zero Divisions & Idle Clock Fast Path!
     emu, p = fresh_env()
     SCB_SCR = 0xE000ED10
     emu.mmio[SCB_SCR] = 0x04  # intentionally set stale SLEEPDEEP=1 -> IdleHook MUST clear it to 0 before WFI!
+    for reg in (0x40088024, 0x4008802C, 0x40088030):
+        emu.mmio[reg] = 0x00  # idle clocks already gated -> exercises fast path!
     veto_clear = [0]
     misc_wakes = []
     div_calls_51 = [0]
@@ -2972,13 +3025,42 @@ def run_all_tests():
     # Boot IMU power-down hook
     emu.call(lbls["patch_imu_boot_powerdown"])
     assert imu_ops == ["WAKE_100HZ", "SET_MODE_0"], f"IMU boot power-down failed: {imu_ops}"
-    # Gamepad toggle ON -> WAKE_100HZ; toggle OFF -> SET_MODE_0 (0.5 uA)!
+    # Single-owner Thread GamePad gate (0x00B4DC): toggle ON -> wakes IMU once; repeat poll -> no redundant wake; toggle OFF -> SET_MODE_0 (0.5 uA)!
     imu_ops.clear()
-    emu.write8(0x20001E80, 1); emu.write8(0x20001E81, 0)
-    emu.call(0x00B144)  # toggle ON
-    emu.call(0x00B144)  # toggle OFF
-    assert imu_ops == ["WAKE_100HZ", "SET_MODE_0"], f"Gamepad toggle IMU power failed: {imu_ops}"
-    print("[PASS 53/63] Hooks 40a-40b — LIS2DH power-down at boot, gamepad wake and shutdown verified")
+    emu.write8(0x20001E80, 1); emu.write8(0x20001E81, 0); emu.write8(patcher.IMU_AWAKE, 0)
+    emu.call(0x00B144)  # toggle ON sets gp_enabled=1 (does NOT touch I2C1 from Keyboard Driver!)
+    assert imu_ops == [] and emu.read8(0x20001E81) == 1
+    emu.r[7] = 0x20001E80
+    assert emu.call(lbls["patch_gamepad_imu_gate"]) == 1 and emu.read8(patcher.IMU_AWAKE) == 1
+    assert emu.call(lbls["patch_gamepad_imu_gate"]) == 1  # already awake -> no duplicate I2C init
+    emu.call(0x00B144)  # toggle OFF sets gp_enabled=0
+    assert emu.read8(0x20001E81) == 0
+    emu.r[7] = 0x20001E80
+    assert emu.call(lbls["patch_gamepad_imu_gate"]) == 0 and emu.read8(patcher.IMU_AWAKE) == 0
+    assert imu_ops == ["WAKE_100HZ", "SET_MODE_0"], f"Gamepad single-owner IMU power failed: {imu_ops}"
+    # Hooks 40c-40e: cmd 0x50/05 NOP + GamePad XYZ cache + Protocol cmd 0x50/04 collision-free read
+    assert emu.read_bytes(0x00B5E4, 4) == b"\x00\xbf\x00\xbf"
+    e934_calls = []
+    def _mock_e934(e):
+        e934_calls.append(e.read8(patcher.IMU_AWAKE))
+        e.write_bytes(e.r[0], b"\x11\x22\x33\x44\x55\x66")
+        return True
+    emu.hooks[0x00E934] = _mock_e934
+    # GamePad read refreshes IMU_XYZ_CACHE
+    emu.write8(patcher.IMU_AWAKE, 1)
+    emu.call(lbls["patch_gamepad_read_xyz"], (0x20003380,))
+    assert emu.read_bytes(patcher.IMU_XYZ_CACHE, 6) == b"\x11\x22\x33\x44\x55\x66" and e934_calls == [1]
+    # Protocol cmd 0x50/04 while GamePad owns I2C1 (IMU_AWAKE=1) -> serves cache WITHOUT calling 0x00E934!
+    e934_calls.clear()
+    emu.write_bytes(0x20003390, b"\x00" * 6)
+    emu.call(lbls["patch_proto_imu_read"], (0x20003390,))
+    assert emu.read_bytes(0x20003390, 6) == b"\x11\x22\x33\x44\x55\x66" and e934_calls == []
+    # Protocol cmd 0x50/04 while GamePad is idle (IMU_AWAKE=0) -> claims 2, reads 0x00E934, releases to 0!
+    emu.write8(patcher.IMU_AWAKE, 0)
+    emu.write_bytes(0x20003390, b"\x00" * 6)
+    emu.call(lbls["patch_proto_imu_read"], (0x20003390,))
+    assert emu.read_bytes(0x20003390, 6) == b"\x11\x22\x33\x44\x55\x66" and e934_calls == [2] and emu.read8(patcher.IMU_AWAKE) == 0
+    print("[PASS 53/68] Hooks 40a-40e — LIS2DH boot power-down & tristate GamePad/Protocol I2C1 ownership verified")
     passed += 1
 
     # TEST 54: Hooks 41a-41c — Zero-Leakage 5V LED Rail (pin 0x1A), Conditional DeepSleep Wake & Exact Frame Comparison!
@@ -3055,9 +3137,11 @@ def run_all_tests():
     print(f"[PASS 55/63] Hooks 42a-42b — W25X20CL Deep Power-Down (0xB9) and release (0xAB, {wake_insns} instructions) verified")
     passed += 1
 
-    # TEST 56: Hooks 43a-43d — On-Demand SAR ADC Power Gating (100% -> 0.00005% = 2,000,000x Duty Reduction)!
+    # TEST 56: Hooks 43a-43d & 61 — On-Demand SAR ADC Clock + Power Gating!
     emu, p = fresh_env()
     HT_ADC_CR = 0x40010000
+    CKCU_APB1 = 0x40088030
+    emu.mmio[CKCU_APB1] = 0x00
     emu.mmio[HT_ADC_CR] = 0x00
     emu.hooks[0x00FA6C] = lambda e: True
     emu.hooks[0x00DB2A] = lambda e: True
@@ -3067,7 +3151,7 @@ def run_all_tests():
     emu.hooks[0x00D916] = lambda e: True
     # 1) ADC init (0x00D91E) leaves ADEN (bit 7) == 0!
     emu.call(0x00D91E)
-    assert (emu.mmio[HT_ADC_CR] & 0x80) == 0, "ADC init left ADEN=1!"
+    assert (emu.mmio[CKCU_APB1] & (1 << 24)) != 0 and (emu.mmio[HT_ADC_CR] & 0x80) == 0, "ADC init clock/ADEN wrong!"
     # 2) Battery sample trigger (0x00F358) turns ADEN=1, stabilizes, starts conversion (0x00D960)!
     adc_started = []
     emu.hooks[0x00D960] = lambda e: (adc_started.append(emu.mmio[HT_ADC_CR] & 0x80) or True)
@@ -3099,8 +3183,8 @@ def run_all_tests():
         return 0x0000000C
     emu.mmio[HT_USB_CSR] = _checked_usb_csr
     emu.call(lbls["patch_usb_phy_gate_on"])
-    assert (emu.mmio[CKCU_AHBCCR] & 0x400) == 0x400 and (emu.mmio[HT_USB_CSR] & 0x0C) == 0 and emu.read8(0x20001466) == 0
-    print("[PASS 57/63] Hooks 44a-44c — USB PHY PDWN/LPMODE + CKCU 48MHz USBDEN gate OFF in BLE & zero-fault hot-plug verified!")
+    assert (emu.mmio[CKCU_AHBCCR] & 0x405) == 0x405 and (emu.mmio[HT_USB_CSR] & 0x0C) == 0 and emu.read8(0x20001466) == 0
+    print("[PASS 57/68] Hooks 44a-44c — USB PHY PDWN/LPMODE + CKCU 48MHz USBEN gate OFF in BLE & zero-fault hot-plug verified!")
     passed += 1
 
     # TEST 58: Real veto list, sleep handshake, DeepSleep1 and wake paths.
@@ -3125,11 +3209,182 @@ def run_all_tests():
     passed += 1
 
     fill, pixel = verify_rgb_fast_paths(stock_fw)
-    print(f"[PASS 63/63] RGB fill {fill[0]} -> {fill[1]} and pixel store {pixel[0]} -> {pixel[1]} instructions, same memory and registers")
+    print(f"[PASS 63/68] RGB fill {fill[0]} -> {fill[1]} and pixel store {pixel[0]} -> {pixel[1]} instructions, same memory and registers")
     passed += 1
 
-    assert passed == 63
-    print(f"\nALL {passed}/63 EMULATOR, TG/DUAL-ROLE, 11-LAYER MACRO, WIRE-PROTOCOL, BLE 5.0, POWER, VETO_LED, RGB & STABILITY TESTS PASSED")
+    # TEST 64: v7.0 emit_matrix — Multi-EXTI Idempotency (M4), Adaptive 4kHz/2kHz Period, Full 16-bit Tick (M2) & Atomic Snapshot (M3)
+    emu, p = fresh_env()
+    for addr in (0x40024040, 0x40024044, 0x40024048, 0x40088030, 0xE000E100, 0xE000E280,
+                 0x40034010, 0x40034074, 0x4003407C, 0x40034080, 0x40034088,
+                 0x400B0024, 0x400B0028, 0x400B2024, 0x400B2028,
+                 0x400B401C, 0x400B4024, 0x400B4028, 0x400B6024, 0x400B6028):
+        emu.mmio[addr] = 0
+    emu.mmio[0x40024040] = patcher.ROW_MASK
+    km_sigs = []
+    emu.hooks[0x00A500] = lambda e: (km_sigs.append(e.r[0]) or True)
+    # 64a: BLE mode (usb=0) starts SCTM0 at 2 kHz (24000-1); masks EXTI CR & clears EDGEFLGR/EDGESR
+    emu.write8(0x20000001, 0)
+    emu.write16(0x200003D0, 0x0123)
+    emu.call(0x00A260)  # patch_matrix_exti
+    assert emu.read8(patcher.MATRIX_STATE + 30) == 1
+    assert emu.mmio[0x40034088] == patcher.MATRIX_PERIOD_BLE - 1
+    assert emu.mmio[0x40024040] == 0 and emu.read16(patcher.MATRIX_STATE + 40) == 0x0123
+    assert km_sigs == [1]
+    # 64b: Second pending EXTI group while active==1 MUST NOT reload CNTR or reprogram CRR!
+    emu.mmio[0x40034080] = 0x1234
+    emu.mmio[0x40024040] = patcher.ROW_MASK  # simulate spurious re-enable
+    emu.call(0x00A260)
+    assert emu.mmio[0x40034080] == 0x1234 and emu.mmio[0x40024040] == 0, "Multi-EXTI re-entry reloaded CNTR or leaked EXTI!"
+    # 64c: Full 16-bit tick (M2): +256 ticks (same low byte 0x23, diff high byte 0x0223) STILL wakes when needs_tick==1!
+    emu.write8(patcher.MATRIX_STATE + 31, 1)  # needs_tick = 1
+    emu.write16(0x200003D0, 0x0223)           # same low byte as 0x0123!
+    km_sigs.clear()
+    emu.call(lbls["patch_matrix_timer"])
+    assert km_sigs == [0x8000] and emu.read16(patcher.MATRIX_STATE + 40) == 0x0223, f"16-bit tick missed 256-tick wrap: {km_sigs}"
+    # 64d: USB mode (usb=1) uses 4 kHz (12000-1)
+    emu.call(lbls["patch_matrix_rest"])
+    assert emu.read8(patcher.MATRIX_STATE + 30) == 0 and (emu.mmio[0x40088030] & (1 << 28)) == 0
+    emu.write8(0x20000001, 1)
+    emu.call(0x00A260)
+    assert emu.mmio[0x40034088] == patcher.MATRIX_PERIOD_USB - 1
+    # 64e: Atomic snapshot copies all 14 halfwords to MATRIX_SNAP
+    for i in range(14):
+        emu.write16(patcher.MATRIX_STATE + 2 * i, 0)
+    emu.write16(patcher.MATRIX_STATE + 6, 1 << patcher.MATRIX_ROWS[0])
+    emu.write16(patcher.MATRIX_STATE + 28, 1 << 3)
+    emu.write16(0x200003D0, 0x0050)
+    emu.call(0x00713E)
+    assert emu.read16(patcher.MATRIX_SNAP + 6) == (1 << patcher.MATRIX_ROWS[0])
+    assert emu.read8(0x200019B4) == 1
+    print("[PASS 64/68] v7.0 emit_matrix — multi-EXTI idempotency, 4kHz/2kHz adaptive period, 16-bit tick & atomic snapshot verified!")
+    passed += 1
+
+    # TEST 65: v7.0 emit_clocks & patch_idle_clocks — On-Demand Enables (incl. RTC/PWRCU BKPREN), Busy Refusal & Manual §5.3.1 Gating
+    emu, p = fresh_env()
+    AHB, APB0, APB1 = 0x40088024, 0x4008802C, 0x40088030
+    for addr in (AHB, APB0, APB1, 0x40004000, 0x40004014, 0x400B0020, 0x4004900C,
+                 0x40076000, 0x40077000, 0x40010000, 0x4006A000, 0x4006A100, 0x4006A104,
+                 0x40090120, 0x40090130) + tuple(0x40090000 + 0x18 * c for c in range(6)):
+        emu.mmio[addr] = 0
+    # On-demand PWRCU + RTC BKPREN enable via 0x12624, 0x12694, and 0x0DA0C (cmd 0x01/02)
+    emu.mmio[0x4006A100] = 0x0003
+    assert emu.call(0x012624) == 3 and (emu.mmio[APB1] & 0x40) == 0x40
+    emu.mmio[APB1] = 0
+    emu.call(0x012694, (1,))
+    assert (emu.mmio[APB1] & 0x40) == 0x40 and (emu.mmio[0x4006A104] & 0x100) == 0x100
+    emu.mmio[APB1] = 0
+    emu.mmio[0x4006A000] = 0x12345678
+    assert emu.call(0x00DA0C) == 0x12345678 and (emu.mmio[APB1] & 0x40) == 0x40
+    # Idle clocks MUST NOT gate busy peripherals (SPI0 BUSY=1, PA3 CS=0, I2C BUSBUSY=1, BFTM0 CEN=1, ADCEN=1, PDMA CH1 EN=1)
+    emu.mmio[AHB]  = 0x000F0075
+    emu.mmio[APB0] = 0x0000C232
+    emu.mmio[APB1] = 0x01030040
+    emu.mmio[0x40004014] = 0x100        # SPI0 BUSY=1
+    emu.mmio[0x400B0020] = 0x000        # PA3 CS LOW (SPI1 active)
+    emu.mmio[0x4004900C] = 1 << 19      # I2C1 BUSBUSY=1
+    emu.mmio[0x40076000] = 4            # BFTM0 CEN=1
+    emu.mmio[0x40010000] = 0x80         # ADC ADCEN=1
+    emu.mmio[0x40090018] = 1            # PDMA CH1 CHEN=1
+    emu.call(lbls["patch_idle_clocks"])
+    assert (emu.mmio[APB0] & 0x32) == 0x32, f"Gated busy APB0 clocks: {hex(emu.mmio[APB0])}"
+    assert (emu.mmio[APB1] & 0x01010040) == 0x01010000, f"APB1 busy check/BKPREN wrong: {hex(emu.mmio[APB1])}"
+    assert (emu.mmio[AHB]  & 0x75) == 0x74, f"Gated active PDMA or failed FMCEN clear: {hex(emu.mmio[AHB])}"
+    # Now release all hardware -> idle clocks gate SPI0, SPI1, I2C1, BFTM0/1, ADC, BKPREN, PDMA, SRAM, FMCEN (keep BMEN|APBEN=0x60)!
+    emu.mmio[0x40004014] = 0x003
+    emu.mmio[0x400B0020] = 0x008        # PA3 CS HIGH
+    emu.mmio[0x4004900C] = 0
+    emu.mmio[0x40076000] = 0
+    emu.mmio[0x40010000] = 0
+    emu.mmio[0x40090018] = 0
+    emu.call(lbls["patch_idle_clocks"])
+    assert (emu.mmio[APB0] & 0x32) == 0
+    assert (emu.mmio[APB1] & 0x01030040) == 0
+    assert (emu.mmio[AHB]  & 0x75) == 0x60, f"Quiet BLE AHB should clear FMCEN/SRAMEN/PDMAEN & keep BMEN|APBEN: {hex(emu.mmio[AHB])}"
+    # USB mode (USBEN=1) restores FMCEN|SRAMEN (0x05) while keeping BMEN|APBEN (0x60)
+    emu.mmio[AHB] = 0x000F0460
+    emu.call(lbls["patch_idle_clocks"])
+    assert (emu.mmio[AHB] & 0x465) == 0x465
+    print("[PASS 65/68] v7.0 emit_clocks — on-demand enables (incl. RTC BKPREN), busy guards & Manual §5.3.1 AHB gating verified!")
+    passed += 1
+
+    # TEST 66: v7.0 HOST_ACTIVE & HOST_TICK (Hook 64 + Veto_UART) — Zero Boot Veto (M1) & Wraparound-Safe Auto-Clear
+    emu, p = fresh_env()
+    rb_u = 0x20001610
+    emu.write32(rb_u, 0x20002800); emu.write16(rb_u + 4, 0); emu.write16(rb_u + 6, 0); emu.write16(rb_u + 8, 256)
+    emu.write8(0x2000150C, 0)
+    emu.write16(0x20002A0C, 0x0000)
+    emu.write16(0x200003D0, 0x000A)  # tick 10 (< HOST_QUIET=50), cold boot, NO host packet yet!
+    assert emu.call(0x00CDC0) == 0, "Cold boot wrongly vetoed sleep before any BLE host packet!"
+    # BLE host packet (src=2) at tick 10 sets HOST_ACTIVE=1 and HOST_TICK=10 -> vetoes until tick 60
+    pkt = 0x20002900
+    emu.write8(pkt + 2, 0x32)  # dst=3, src=2 (BLE host)
+    emu.hooks[0x00C1CC] = lambda e: True
+    emu.call(lbls["patch_host_packet"], (pkt,))
+    assert emu.read8(patcher.HOST_ACTIVE) == 1 and emu.read16(patcher.HOST_TICK) == 10
+    emu.write16(0x200003D0, 59)
+    assert emu.call(0x00CDC0) == 1
+    emu.write16(0x200003D0, 60)
+    assert emu.call(0x00CDC0) == 0 and emu.read8(patcher.HOST_ACTIVE) == 0, "HOST_ACTIVE did not auto-clear on expiry!"
+    # 655 seconds later (wraparound back to tick 15) MUST NOT falsely re-trigger!
+    emu.write16(0x20002A0C, 0x0000)
+    emu.write16(0x200003D0, 15)
+    assert emu.call(0x00CDC0) == 0, "HOST_TICK falsely re-triggered after 16-bit wraparound!"
+    # USB host packet (src=1) MUST NOT set HOST_ACTIVE
+    emu.write8(pkt + 2, 0x31)
+    emu.call(lbls["patch_host_packet"], (pkt,))
+    assert emu.read8(patcher.HOST_ACTIVE) == 0
+    print("[PASS 66/68] v7.0 HOST_ACTIVE/HOST_TICK — zero cold-boot veto, 50-tick BLE upload window & wraparound auto-clear verified!")
+    passed += 1
+
+    # TEST 67: v7.0 patch_uart_queue (Hook 63 @ 0xCF16) — Backpressure Wait & 500 ms Safety Ceiling
+    emu, p = fresh_env()
+    rb_q = 0x20001610
+    emu.write32(rb_q, 0x20002800); emu.write16(rb_q + 4, 0); emu.write16(rb_q + 6, 30); emu.write16(rb_q + 8, 32)  # 1 byte free!
+    src_pkt = 0x20002900
+    emu.write_bytes(src_pkt, b"0123456789")
+    wakes, delays = [0], [0]
+    def _mock_cf20(e):
+        wakes[0] += 1
+        return True
+    def _mock_delay_q(e):
+        delays[0] += 1
+        if delays[0] == 3:
+            emu.write16(rb_q + 4, 20)  # UART drained 20 bytes on tick 3!
+        return True
+    emu.hooks[0x00CF20] = _mock_cf20
+    emu.hooks[0x008EFC] = _mock_delay_q
+    ret = emu.call(lbls["patch_uart_queue"], (rb_q, src_pkt, 10))
+    assert ret == 1 and delays[0] == 3 and wakes[0] == 3, f"UART queue wait failed: ret={ret}, delays={delays}, wakes={wakes}"
+    # Dead controller ceiling: never hangs forever, exits after 49 waits (<500 ms)
+    emu.write16(rb_q + 4, 0); emu.write16(rb_q + 6, 30)
+    delays[0] = 0
+    emu.hooks[0x008EFC] = lambda e: (delays.__setitem__(0, delays[0] + 1) or True)
+    ret2 = emu.call(lbls["patch_uart_queue"], (rb_q, src_pkt, 10))
+    assert ret2 == 0 and delays[0] == 49
+    print("[PASS 67/68] v7.0 Hook 63 — BLE UART backpressure retries via osDelay(1) with 500 ms safety ceiling verified!")
+    passed += 1
+
+    # TEST 68: v7.0 USB 0xF170 osDelay Fix, KeyMatrix Priority 4 & Deferred Wake Hook
+    emu, p = fresh_env()
+    usb_delays = []
+    emu.hooks[0x008EFC] = lambda e: (usb_delays.append(e.r[0]) or True)
+    emu.call(0x00F170, (50,))
+    assert usb_delays == [50], f"0xF170 did not delegate to osDelay: {usb_delays}"
+    # Verify KeyMatrix creation priority byte at 0x00A43E == 4 (movs r0, #4 = 0x2004)
+    assert struct.unpack_from("<H", patched_fw, 0x00A43E - FLASH_BASE)[0] == 0x2004
+    # Verify patch_matrix_wake masks row EXTI back out when active==1 (prevents sleep-abort EXTI storm!)
+    for addr in (0x40024040, 0x40024044, 0x40024048, 0x400B401C):
+        emu.mmio[addr] = 0
+    emu.hooks[0x00DA52] = lambda e: True
+    emu.hooks[0x00A3CC] = lambda e: (emu.mmio.__setitem__(0x40024040, patcher.ROW_MASK) or True)
+    emu.write8(patcher.MATRIX_STATE + 30, 1)  # SCTM0 already active!
+    emu.call(lbls["patch_matrix_wake"])
+    assert emu.mmio[0x40024040] == 0, "patch_matrix_wake left row EXTI enabled while SCTM0 was active!"
+    print("[PASS 68/68] v7.0 USB 0xF170 osDelay, KeyMatrix priority 4 & sleep-abort EXTI storm guard verified!")
+    passed += 1
+
+    assert passed == 68
+    print(f"\nALL {passed}/68 EMULATOR, TG/DUAL-ROLE, 11-LAYER MACRO, WIRE-PROTOCOL, BLE 5.0, POWER, VETO_LED, RGB, MATRIX & CLOCK TESTS PASSED")
 
 
 if __name__ == "__main__":

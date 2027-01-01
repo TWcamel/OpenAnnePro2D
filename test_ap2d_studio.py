@@ -51,9 +51,9 @@ class SleepSettingsTest(unittest.TestCase):
             with self.subTest(secs=secs):
                 data = struct.pack("<H", secs)
                 self.dev.transact.reset_mock()
-                self.dev.transact.side_effect = [(data, None), (data + b"AP2D\x06\x01", None)]
+                self.dev.transact.side_effect = [(data, None), (data + b"AP2D\x07\x00", None)]
                 self.assertEqual(self.request({"ble_sleep_secs": secs}), (200, {"status": "ok", "ble_sleep_secs": secs,
-                                                                                "mod_version": "v6.1"}))
+                                                                                "mod_version": "v7.0"}))
                 self.assertEqual(self.dev.transact.call_args_list, [
                     call(0x01, 0x0F, data, timeout=2.0, version=0x12),
                     call(0x81, 0x0F, b"AP2V", timeout=1.5),
@@ -61,8 +61,8 @@ class SleepSettingsTest(unittest.TestCase):
 
     def test_version_probe_falls_back_and_rejects_damaged_reply(self):
         secs = b"\x0a\0"
-        for replies, version in (([b"AP2D\x06\x01"], "v6.1"), ([b"AP2D\x06\x02"], "v6.2"),
-                                 ([b"", b"AP2D\x06"], "v6"), ([b"", b""], None)):
+        for replies, version in (([b"AP2D\x07\x00"], "v7.0"), ([b"AP2D\x06\x01"], "v6.1"),
+                                 ([b"AP2D\x06\x02"], "v6.2"), ([b"", b"AP2D\x06"], "v6"), ([b"", b""], None)):
             with self.subTest(version=version):
                 self.dev.transact.reset_mock()
                 self.dev.transact.side_effect = [(b"\x14", None)] + [(secs + tail, None) for tail in replies]
@@ -116,7 +116,7 @@ class SleepSettingsTest(unittest.TestCase):
         self.assertIn("tap_timeout_ms_error", data)
 
     def test_cli(self):
-        reply = b"AP2D\x06\x01"
+        reply = b"AP2D\x07\x00"
         self.dev.transact.side_effect = [(b"\xff\xff" + reply, None), (b"\x10\x0e", None), (b"\x10\x0e" + reply, None)]
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(studio.cmd_ble_sleep(SimpleNamespace(secs=None)), 0)
@@ -130,10 +130,10 @@ class SleepSettingsTest(unittest.TestCase):
     def test_info_identifies_version_without_writing(self):
         device = dict(path="test", is_iap=False, is_vendor_comm=True, usage_page=0xFF00,
                       interface=1, bcdDevice="0200", accessible=True, name="AnnePro 2D")
-        self.dev.transact.side_effect = [(bytes.fromhex("080300000d02"), None), (b"\x0a\0AP2D\x06\x01", None)]
+        self.dev.transact.side_effect = [(bytes.fromhex("080300000d02"), None), (b"\x0a\0AP2D\x07\x00", None)]
         with patch.object(studio, "find_ap2d_devices", return_value=[device]), contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(studio.cmd_info(SimpleNamespace()), 0)
-        self.assertIn("10 s (v6.1 confirmed)", out.getvalue())
+        self.assertIn("10 s (v7.0 confirmed)", out.getvalue())
         self.assertEqual(self.dev.transact.call_args_list, [
             call(0x01, 0x03, b"", timeout=1.5),
             call(0x81, 0x0F, b"AP2V", timeout=1.5),
