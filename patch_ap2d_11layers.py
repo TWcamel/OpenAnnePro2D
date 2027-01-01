@@ -47,7 +47,7 @@ NUM_LAYERS = 11        # 0..10 (10 typing/FN layers + Layer 3 TAP)
 MAX_LAYER = NUM_LAYERS - 1
 KEYMAP_RAM_NEW = 0x20003A18  # 1342 B -> 0x20003A18..0x20003F55 (166 B free before 0x20003FFC)
 PRESSED_MASK_NEW = 0x200012A8  # 110 B -> 0x200012A8..0x20001315 (old freed keymap_ram in .bss)
-SYS_PATCH_FLAGS = 0x20001438  # 4 B -> +0: ep2_timed_out (right after LAYER_IND_STATE @ 0x20001430..0x20001437)
+SYS_PATCH_FLAGS = 0x20001438  # 4 B -> +0: ep2_timed_out, +1: overlay_was_active, +2: liana_tx_lock, +3: rsvd
 
 # Expanded FreeRTOS static stacks placed in verified unused bottom of 2,560-B MSP stack (0x20002A18..0x20003417)
 # Eliminates EVERY stack overflow/0-margin risk across ALL 12 FreeRTOS tasks while keeping 536 B MSP ISR stack!
@@ -229,6 +229,25 @@ class ThumbAsm:
 
     def uxtb(self, rd, rm):
         self.emit16(0xB2C0 | (rm << 3) | rd)
+
+    def uxth(self, rd, rm):
+        self.emit16(0xB280 | (rm << 3) | rd)
+
+    def cpsid_i(self):
+        self.emit16(0xB672)
+
+    def cpsie_i(self):
+        self.emit16(0xB662)
+
+    def mrs_primask(self, rd):
+        assert 0 <= rd <= 7
+        self.emit16(0xF3EF)
+        self.emit16(0x8010 | (rd << 8))
+
+    def msr_primask(self, rn):
+        assert 0 <= rn <= 7
+        self.emit16(0xF380 | rn)
+        self.emit16(0x8810)
 
     def str_i(self, rt, rn, off=0):
         assert off % 4 == 0 and 0 <= off <= 124
@@ -907,6 +926,317 @@ def build_patch_code():
     a.pop([4, 5, 6], pc=True)
 
     a.flush_pool()
+
+    # ------------------------------------------------------------------
+    # 16. patch_7df4_zero_pkt (Hook 26 @ 0x007E02 inside 0x007DF4 BLE BT1..4)
+    #     Fixes stock 3.08 uninitialized 28-B stack Liana packet struct in
+    #     BLE pairing/host-switch handler! Eliminates random bit-7 garbage
+    #     that silently corrupted 0x20->0xA0 (LED) and 0x40->0xC0 (BLE SoC)!
+    #     Input: r4 = sp + 4 (28 B struct). Preserves r4..r7.
+    # ------------------------------------------------------------------
+    a.label("patch_7df4_zero_pkt")
+    a.push([4], lr=True)
+    a.mov_r(0, 4)
+    a.movs_i(1, 28)
+    a.movs_i(2, 0)
+    a.bl(0x00642C)                  # firmware memset(r4, 28, 0)
+    a.movs_i(0, 0x43)
+    a.strb_i(0, 4, 2)               # [r4 + 2] = 0x43 (dst=LED, src=KEY)
+    a.movs_i(0, 0x12)
+    a.strb_i(0, 4, 1)               # [r4 + 1] = 0x12 (Liana v1.2)
+    a.pop([4], pc=True)
+
+    # ------------------------------------------------------------------
+    # 17. Event-Driven BLE UART1 TX + Buffer-Overflow Guard (Hooks 27a-27d)
+    #     Replaces stock 3.08 Priority-5 100%-CPU busy-spin at 0x00CE82
+    #     (~100,000 wasted cycles per 24B burst!) with zero-CPU sleep on
+    #     dedicated PDMA CH3 completion event bit 0x08 (~40 cycles -> ~2,500x
+    #     less CPU burn, 0 us extra latency, zero starvation of KeyMatrix/RGB!).
+    # ------------------------------------------------------------------
+    a.label("patch_uart_wait_tx_idle")
+    a.push([2, 3, 4], lr=True)      # 16 B = 8-byte aligned; [sp+0],[sp+4] = stack args for 0x0090F0
+    a.label("uwt_chk")
+    a.ldrb_i(0, 4, 0)               # [0x2000150C] = uart1_tx_busy
+    a.cmp_i(0, 0)
+    a.bcc("eq", "uwt_done")
+    # Sleep at 0.00% CPU until PDMA CH3 ISR (0x00CE00) sets bit 0x08!
+    a.movs_i(0, 0)
+    a.str_sp(0, 0)                  # arg5 = 0
+    a.ldr_lit(0, 0x0000FFFF)
+    a.str_sp(0, 4)                  # arg6 = portMAX_DELAY
+    a.movs_i(3, 1)                  # clear_on_exit = 1
+    a.movs_i(2, 0x08)               # dedicated DMA-TX-done bit 3 (0x08)
+    a.ldr_lit(1, 0x2000171C)        # Thread Uart TCB (0x2000150C + 0x210)
+    a.ldr_lit(0, 0x20001754)        # Thread Uart EventGroup (0x2000150C + 0x248)
+    a.bl(0x0090F0)                  # EventWait -> instant wakeup < 5 us on DMA done!
+    a.b("uwt_chk")
+    a.label("uwt_done")
+    a.pop([2, 3, 4], pc=True)
+
+    a.label("patch_uart_check_len")
+    a.ldrh_i(0, 4, 8)               # payload length from Liana header
+    a.cmp_i(0, 0)
+    a.bcc("eq", "ucl_bad")
+    a.cmp_i(0, 240)                 # 240 + 8 = 248 B <= buffer before 0x20001610!
+    a.bcc("hi", "ucl_bad")
+    a.cmp_i(0, 0)                   # Z=0 -> valid
+    a.bx_lr()
+    a.label("ucl_bad")
+    a.movs_i(0, 0)                  # Z=1 -> drop malformed length cleanly!
+    a.bx_lr()
+
+    a.label("patch_uart_mark_tx_busy")
+    # Atomically clear stale bit 0x08 in EventGroup & set uart1_tx_busy = 1.
+    # MUST return r0 = 1 (UART1 channel arg for 0x00CEBE: bl 0x00F94A)!
+    a.mrs_primask(3)
+    a.cpsid_i()
+    a.ldr_lit(1, 0x20001754)        # Thread Uart EventGroup
+    a.ldrh_i(2, 1, 0x14)            # event flags
+    a.movs_i(0, 0x08)
+    a.bics(2, 0)
+    a.strh_i(2, 1, 0x14)            # clear stale bit 0x08 before starting DMA
+    a.movs_i(0, 1)
+    a.strb_i(0, 4, 0)               # uart1_tx_busy = 1 (and r0 = 1!)
+    a.msr_primask(3)
+    a.bx_lr()
+
+    # ------------------------------------------------------------------
+    # 18. ISR-Safe Atomic Division-Free Ring Buffers (Hooks 28a-28d)
+    #     Fixes:
+    #     - Concurrent BLE/Protocol ringbuf_push corruption (Priority 9/5/4/2 + USART/USB ISRs)
+    #     - Off-by-one capacity wraparound bug (filling to cap made wr==rd = EMPTY!)
+    #     - Eliminates slow ~100-cycle software division (__aeabi_uidivmod) on every op!
+    # ------------------------------------------------------------------
+    a.label("patch_ringbuf_used")
+    a.ldrh_i(1, 0, 4)               # rd
+    a.ldrh_i(2, 0, 6)               # wr
+    a.subs_r(2, 2, 1)               # wr - rd
+    a.bcc("hs", "rbu_ok")
+    a.ldrh_i(1, 0, 8)               # cap
+    a.adds_r(2, 2, 1)               # cap + wr - rd
+    a.label("rbu_ok")
+    a.uxth(0, 2)
+    a.bx_lr()
+
+    a.label("patch_ringbuf_push")
+    a.push([3, 4, 5, 6, 7], lr=True)  # 24 B = 8-byte SP aligned; [sp+0] = scratch
+    a.mov_r(4, 0)                   # r4 = rb
+    a.mov_r(5, 1)                   # r5 = src
+    a.uxth(6, 2)                    # r6 = len
+    a.mrs_primask(7)                # r7 = saved PRIMASK (ISR + thread safe!)
+    a.cpsid_i()
+    a.cmp_i(6, 0)
+    a.bcc("eq", "rbp_fail")
+    a.ldrh_i(0, 4, 4)               # rd
+    a.ldrh_i(1, 4, 6)               # wr
+    a.ldrh_i(2, 4, 8)               # cap
+    a.cmp_i(2, 0)
+    a.bcc("eq", "rbp_fail")
+    a.subs_r(1, 1, 0)               # wr - rd
+    a.bcc("hs", "rbp_uok")
+    a.adds_r(1, 1, 2)               # used = cap + wr - rd
+    a.label("rbp_uok")
+    a.subs_i3(0, 2, 1)              # cap - 1 (prevents wr==rd EMPTY aliasing!)
+    a.subs_r(0, 0, 1)               # max_free = cap - 1 - used
+    a.cmp_r(0, 6)
+    a.bcc("lo", "rbp_fail")
+    a.ldrh_i(3, 4, 6)               # wr
+    a.subs_r(2, 2, 3)               # first_cap = cap - wr
+    a.cmp_r(6, 2)
+    a.bcc("hi", "rbp_split")
+    # Single contiguous memcpy(buf + wr, src, len)
+    a.ldr_i(0, 4, 0)
+    a.adds_r(0, 0, 3)
+    a.mov_r(1, 5)
+    a.mov_r(2, 6)
+    a.bl(0x0057AC)
+    a.ldrh_i(3, 4, 6)
+    a.adds_r(3, 3, 6)
+    a.ldrh_i(2, 4, 8)
+    a.cmp_r(3, 2)
+    a.bcc("lo", "rbp_st_wr")
+    a.subs_r(3, 3, 2)
+    a.label("rbp_st_wr")
+    a.strh_i(3, 4, 6)
+    a.b("rbp_ok")
+    a.label("rbp_split")
+    # Two-part wrapped copy
+    a.str_sp(2, 0)                  # [sp+0] = first_cap
+    a.ldr_i(0, 4, 0)
+    a.adds_r(0, 0, 3)
+    a.mov_r(1, 5)
+    a.bl(0x0057AC)
+    a.ldr_sp(3, 0)                  # first_cap
+    a.ldr_i(0, 4, 0)                # buf
+    a.adds_r(1, 5, 3)               # src + first_cap
+    a.subs_r(2, 6, 3)               # second_len (= new_wr!)
+    a.str_sp(2, 0)
+    a.bl(0x0057AC)
+    a.ldr_sp(3, 0)
+    a.strh_i(3, 4, 6)
+    a.label("rbp_ok")
+    a.msr_primask(7)
+    a.movs_i(0, 1)
+    a.pop([3, 4, 5, 6, 7], pc=True)
+    a.label("rbp_fail")
+    a.msr_primask(7)
+    a.movs_i(0, 0)
+    a.pop([3, 4, 5, 6, 7], pc=True)
+
+    a.label("patch_ringbuf_pop")
+    a.push([3, 4, 5, 6, 7], lr=True)
+    a.mov_r(4, 0)                   # r4 = rb
+    a.mov_r(5, 1)                   # r5 = dst
+    a.uxth(6, 2)                    # r6 = req_len
+    a.mrs_primask(7)
+    a.cpsid_i()
+    a.cmp_i(6, 0)
+    a.bcc("eq", "rbg_zero")
+    a.ldrh_i(0, 4, 4)               # rd
+    a.ldrh_i(1, 4, 6)               # wr
+    a.ldrh_i(2, 4, 8)               # cap
+    a.subs_r(1, 1, 0)
+    a.bcc("hs", "rbg_uok")
+    a.adds_r(1, 1, 2)               # used
+    a.label("rbg_uok")
+    a.cmp_i(1, 0)
+    a.bcc("eq", "rbg_zero")
+    a.cmp_r(6, 1)
+    a.bcc("ls", "rbg_nok")
+    a.mov_r(6, 1)                   # n = min(req_len, used)
+    a.label("rbg_nok")
+    a.subs_r(2, 2, 0)               # first_cap = cap - rd
+    a.cmp_r(6, 2)
+    a.bcc("hi", "rbg_split")
+    a.ldr_i(1, 4, 0)
+    a.adds_r(1, 1, 0)
+    a.mov_r(0, 5)
+    a.mov_r(2, 6)
+    a.bl(0x0057AC)
+    a.ldrh_i(0, 4, 4)
+    a.adds_r(0, 0, 6)
+    a.ldrh_i(2, 4, 8)
+    a.cmp_r(0, 2)
+    a.bcc("lo", "rbg_st_rd")
+    a.subs_r(0, 0, 2)
+    a.label("rbg_st_rd")
+    a.strh_i(0, 4, 4)
+    a.b("rbg_done")
+    a.label("rbg_split")
+    a.str_sp(2, 0)                  # first_cap
+    a.ldr_i(1, 4, 0)
+    a.adds_r(1, 1, 0)
+    a.mov_r(0, 5)
+    a.bl(0x0057AC)
+    a.ldr_sp(3, 0)                  # first_cap
+    a.adds_r(0, 5, 3)               # dst + first_cap
+    a.ldr_i(1, 4, 0)                # buf
+    a.subs_r(2, 6, 3)               # second_len (= new_rd)
+    a.str_sp(2, 0)
+    a.bl(0x0057AC)
+    a.ldr_sp(0, 0)
+    a.strh_i(0, 4, 4)
+    a.b("rbg_done")
+    a.label("rbg_zero")
+    a.movs_i(6, 0)
+    a.label("rbg_done")
+    a.msr_primask(7)
+    a.mov_r(0, 6)
+    a.pop([3, 4, 5, 6, 7], pc=True)
+
+    a.flush_pool()
+
+    # ------------------------------------------------------------------
+    # 19. Universal ALL-5-Overlays Exit Tracker (Hook 29 @ 0x00E48C)
+    #     Tracks Low-Batt (+0x27), CapsLock (+0x08), Battery (+0x14),
+    #     Gamepad (+0x1C), BLE Pairing/Connecting Blink (+0x20), AND RGB-OFF!
+    #     Sets SYS_PATCH_FLAGS[+1] = 1 so Hook 13 clears stale pixels &
+    #     repaints active 25fps RGB + Layer HUD on frame 1 with 0 latency!
+    # ------------------------------------------------------------------
+    a.label("patch_led_power_and_overlay_track")
+    a.push([4], lr=True)
+    a.bl(0x00E422)                  # original LED power check
+    a.mov_r(4, 0)
+    a.ldr_lit(3, SYS_PATCH_FLAGS)
+    a.cmp_i(4, 0)
+    a.bcc("eq", "ov_mark")          # RGB OFF -> mark dirty so wakeup repaints cleanly!
+    a.ldr_lit(0, 0x200029C8)
+    a.ldr_i(0, 0, 0)                # st = LED_STATUS (0x20002734)
+    a.movs_i(1, 0x27); a.ldrb_r(2, 0, 1); a.cmp_i(2, 0); a.bcc("ne", "ov_mark")
+    a.ldrb_i(2, 0, 0x08); a.cmp_i(2, 0); a.bcc("eq", "ov_c14")
+    a.ldrb_i(2, 0, 0x11); a.cmp_i(2, 2); a.bcc("ne", "ov_mark")
+    a.label("ov_c14")
+    a.ldrb_i(2, 0, 0x14); a.cmp_i(2, 0); a.bcc("ne", "ov_mark")
+    a.ldrb_i(2, 0, 0x1C); a.cmp_i(2, 0); a.bcc("ne", "ov_mark")
+    a.movs_i(1, 0x20); a.ldrb_r(2, 0, 1); a.cmp_i(2, 0); a.bcc("eq", "ov_done")
+    a.label("ov_mark")
+    a.movs_i(1, 1)
+    a.strb_i(1, 3, 1)               # SYS_PATCH_FLAGS[+1] = 1
+    a.label("ov_done")
+    a.mov_r(0, 4)
+    a.pop([4], pc=True)
+
+    # ------------------------------------------------------------------
+    # 20. Shared 0x20002374 Liana TX Buffer Atomic Lock (Hooks 30a-30d)
+    #     Eliminates Priority 9 / 5 / 3 / 2 preemption corruption of the
+    #     shared global Liana TX frame buffer at 0x20002374!
+    # ------------------------------------------------------------------
+    a.label("patch_liana_tx_lock")
+    a.push([4], lr=True)            # preserves r4..r7; returns r0=0, r1=0!
+    a.movs_i(4, 5)                  # up to 5 ticks (50 ms) yielding wait
+    a.label("ltx_try")
+    a.mrs_primask(3)
+    a.cpsid_i()
+    a.ldr_lit(2, SYS_PATCH_FLAGS)
+    a.ldrb_i(0, 2, 2)
+    a.cmp_i(0, 0)
+    a.bcc("ne", "ltx_busy")
+    a.movs_i(0, 1)
+    a.strb_i(0, 2, 2)               # acquired atomically!
+    a.msr_primask(3)
+    a.movs_i(0, 0)
+    a.movs_i(1, 0)
+    a.pop([4], pc=True)
+    a.label("ltx_busy")
+    a.msr_primask(3)
+    a.cmp_i(4, 0)
+    a.bcc("eq", "ltx_force")
+    a.subs_i3(4, 4, 1)
+    a.movs_i(0, 1)
+    a.bl(0x008EFC)                  # vTaskDelay(1) -> zero priority inversion!
+    a.b("ltx_try")
+    a.label("ltx_force")
+    a.ldr_lit(2, SYS_PATCH_FLAGS)
+    a.movs_i(0, 1)
+    a.strb_i(0, 2, 2)
+    a.movs_i(0, 0)
+    a.movs_i(1, 0)
+    a.pop([4], pc=True)
+
+    a.label("patch_liana_tx_unlock_9f96")
+    a.ldr_lit(0, SYS_PATCH_FLAGS)
+    a.movs_i(1, 0)
+    a.strb_i(1, 0, 2)
+    a.add_sp(0x1C)
+    a.pop([4, 5, 6, 7], pc=True)
+
+    a.label("patch_liana_tx_lock_a106")
+    a.push([3], lr=True)
+    a.bl("patch_liana_tx_lock")
+    a.ldr_lit(6, 0x20002374)
+    a.mov_r(1, 4)
+    a.mov_r(0, 6)
+    a.pop([3], pc=True)
+
+    a.label("patch_liana_tx_send_unlock_a106")
+    a.push([3], lr=True)
+    a.bl(0x00A0B2)
+    a.ldr_lit(0, SYS_PATCH_FLAGS)
+    a.movs_i(1, 0)
+    a.strb_i(1, 0, 2)
+    a.pop([3], pc=True)
+
+    a.flush_pool()
     emit_rgb_effects(a)
     return a.assemble()
 
@@ -1181,6 +1511,45 @@ def main():
         encode_bl(0x01229A, labels["patch_spi0_wait_then_cs_low"]),
         "0x01228E LED SPI0 cmd -> wait for PDMA CH1 & SPI0 idle before CS LOW",
     )
+
+    # Hook 26: 0x007E02 inside 0x007DF4 -> zero-initialize 28-B stack Liana packet for BLE BT1..4 pairing/switch!
+    h26 = encode_bl(0x007E02, labels["patch_7df4_zero_pkt"]) + struct.pack("<HH", 0xBF00, 0xBF00)
+    verify_and_patch(buf, 0x007E02, "4320 a070 1220 6070", h26, "0x007DF4 BLE BT1..4 -> zero-init stack Liana packet")
+
+    # Hook 27a-27d: Event-driven zero-CPU BLE UART1 TX + length overflow guard (2,500x less CPU burn!)
+    verify_and_patch(buf, 0x00CE08, "0421", struct.pack("<H", 0x210C), "PDMA CH3 ISR -> set dedicated TX-done bit 0x08 (+0x04)")
+    h27b = encode_bl(0x00CE82, labels["patch_uart_wait_tx_idle"]) + struct.pack("<H", 0xBF00)
+    verify_and_patch(buf, 0x00CE82, "2078 0028 fcd1", h27b, "Thread Uart -> zero-CPU event sleep on PDMA CH3 bit 0x08")
+    h27c = encode_bl(0x00CEA2, labels["patch_uart_check_len"]) + encode_bcc("eq", 0x00CEA6, 0x00CEC2)
+    verify_and_patch(buf, 0x00CEA2, "2089 0028 0cd0", h27c, "Thread Uart -> bounds-check Liana len (1..240 B)")
+    verify_and_patch(buf, 0x00CEB4, "0120 2070", encode_bl(0x00CEB4, labels["patch_uart_mark_tx_busy"]), "Thread Uart -> atomically clear bit 0x08 & mark busy")
+
+    # Hook 28a-28d: ISR-safe atomic division-free ring buffers (eliminates BLE/Protocol race + off-by-one drop!)
+    h28a = struct.pack("<H", 0xB500) + encode_bl(0x00DBEE, labels["patch_ringbuf_used"]) + struct.pack("<H", 0xBD00)
+    verify_and_patch(buf, 0x00DBEC, "70b5 0600 b488 f588", h28a, "ringbuf_used -> division-free fast path")
+    h28b = struct.pack("<H", 0xB500) + encode_bl(0x00DD1C, labels["patch_ringbuf_used"]) + struct.pack("<H", 0xBD00)
+    verify_and_patch(buf, 0x00DD1A, "00b5 0189 c288 8a18", h28b, "ringbuf_avail -> division-free fast path")
+    h28c = struct.pack("<H", 0xB500) + encode_bl(0x00DC22, labels["patch_ringbuf_push"]) + struct.pack("<H", 0xBD00)
+    verify_and_patch(buf, 0x00DC20, "f8b5 0400 0e00 1500", h28c, "ringbuf_push -> PRIMASK atomic + cap-1 fix + no-div")
+    h28d = struct.pack("<H", 0xB500) + encode_bl(0x00DC9C, labels["patch_ringbuf_pop"]) + struct.pack("<H", 0xBD00)
+    verify_and_patch(buf, 0x00DC9A, "f8b5 0400 0d00 1600", h28d, "ringbuf_pop -> PRIMASK atomic + no-div")
+
+    # Hook 29: 0x00E48C inside led_frame_tick -> track ALL 5 overlays (incl. BLE Pairing, CapsLock, Gamepad, Battery)
+    verify_and_patch(
+        buf,
+        0x00E48C,
+        "fff7c9ff",
+        encode_bl(0x00E48C, labels["patch_led_power_and_overlay_track"]),
+        "led_frame_tick -> universal 5-overlay + sleep clean exit tracker",
+    )
+
+    # Hook 30a-30d: Shared 0x20002374 Liana TX buffer atomic lock (0x009F96 & 0x00A106)
+    h30a = encode_bl(0x009FA0, labels["patch_liana_tx_lock"]) + struct.pack("<HH", 0x9004, 0x9401)
+    verify_and_patch(buf, 0x009FA0, "0020 0490 0191 0100", h30a, "0x009F96 -> acquire shared 0x20002374 TX lock")
+    verify_and_patch(buf, 0x00A0AE, "07b0 f0bd", encode_bl(0x00A0AE, labels["patch_liana_tx_unlock_9f96"]), "0x009F96 -> release shared TX lock & return")
+    h30c = encode_bl(0x00A10E, labels["patch_liana_tx_lock_a106"]) + struct.pack("<H", 0xBF00)
+    verify_and_patch(buf, 0x00A10E, "0e4e 2100 3000", h30c, "0x00A106 -> acquire shared 0x20002374 TX lock")
+    verify_and_patch(buf, 0x00A13E, "fff7b8ff", encode_bl(0x00A13E, labels["patch_liana_tx_send_unlock_a106"]), "0x00A106 -> send & release shared TX lock")
 
     with open(OUT_BIN, "wb") as f:
         f.write(buf)

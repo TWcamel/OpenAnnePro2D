@@ -1381,6 +1381,17 @@ def emit_rgb_effects(a):
     a.label("patch_led_frame_wrapper")
     a.push([4], lr=True)
     a.mov_r(4, 0)
+    # Hook 29 integration: if ANY overlay (BLE pairing, CapsLock, Battery, Gamepad, Low-Batt)
+    # or RGB-OFF just exited, clear stale fb & reset HUD/tick for instant 0-frame repaint!
+    a.ldr_lit(1, 0x20001438)    # SYS_PATCH_FLAGS
+    a.ldrb_i(2, 1, 1)           # overlay_was_active
+    a.cmp_i(2, 0)
+    a.bcc("eq", "lfw_normal")
+    a.movs_i(2, 0)
+    a.strb_i(2, 1, 1)           # clear overlay_was_active
+    a.bl("patch_clear_after_overlay")
+    a.label("lfw_normal")
+    a.mov_r(0, 4)
     a.bl("layer_ind_restore_pre")
     a.mov_r(0, 4)
     a.bl(0x00E2F8)
