@@ -1,16 +1,17 @@
-# OpenAnnePro2D — 11-Layer Firmware Mod, Global Layer LED HUD, Creative RGB & Full USB/BLE Stability Fixes
+# OpenAnnePro2D — 11-Layer Firmware Mod, Anti-Misfire Dual-Role Engine, 11-Layer Macros, Creative RGB & Full USB/BLE Stability Fixes
 
 [![Target MCU](https://img.shields.io/badge/MCU-Holtek%20HT32F52352%20(Cortex--M0%2B)-blue)](#architecture--memory-map)
 [![USB ID](https://img.shields.io/badge/USB%20VID%3APID-3311%3Aa298-informational)](#quick-start-linux)
 [![Base Firmware](https://img.shields.io/badge/Base%20FW-HEXCORE%203.08-success)](#firmware-binaries)
-[![Emulator Tests](https://img.shields.io/badge/ARMv6--M%20Emu-39%2F39%20PASS-brightgreen)](#build--verify-from-source)
+[![Emulator Tests](https://img.shields.io/badge/ARMv6--M%20Emu-48%2F48%20PASS-brightgreen)](#build--verify-from-source)
 
-針對 **HEXCORE AnnePro 2D（USB `3311:a298`，HT32F52352 ARM Cortex-M0+）** 原廠 **3.08** 韌體進行全系統 ARMv6-M 逆向與精準二進位修補，在**零犧牲任何原廠功能**的前提下，完成**四大核心升級與全棧（USB + BLE 5.0 + RTOS + SPI0）穩定性與效率重構**：
+針對 **HEXCORE AnnePro 2D（USB `3311:a298`，HT32F52352 ARM Cortex-M0+）** 原廠 **3.08** 韌體進行全系統 ARMv6-M 逆向與精準二進位修補，在**零犧牲任何原廠功能**的前提下，完成**五大核心升級與全棧（KeyMatrix + TAP/FN + Macro + USB + BLE 5.0 + RTOS + SPI0）底層重構（v4）**：
 
-1. **原廠 3.08 全棧（USB + BLE 5.0 + RTOS）13 項底層缺陷與效能瓶頸徹底修復（v3 穩定版）**：完整審計 64 KB 原廠機器碼、12 個 RTOS 執行緒、全部中斷向量與 70 處硬體輪詢迴圈，根除 **Linux 有線模式 `FN2+8` 電量顯示卡死**、**有線模式隨機整機凍結（USB EP2/EP4/EP5 無限自旋死鎖）**、**藍芽 BLE `FN2+1..4` 配對／切機堆疊垃圾損毀封包**、**藍芽 `Thread Uart` Priority-5 100% CPU 忙等（以事件驅動消除 ~2,630× 浪費週期）**、**BLE／協定環形緩衝區多執行緒與中斷競態及滿載 off-by-one 靜默丟包**、**共用 Liana TX 緩衝區 `0x20002374` 搶佔覆寫**、**5 個 RTOS 執行緒堆疊溢位**、**SPI0 PDMA 匯流排競態**、**全 5 種系統提示燈（含藍芽配對／CapsLock／電量／手把）退出殘影**、**`TG→TG` 跨層卡鍵**，並將全部創意 RGB 升級至 **25 fps（平均 CPU < 0.8%）**。
-2. **11 層板載鍵位架構**（`TOP + FN1..FN9` 共 10 個完整可編輯功能層 + 1 個獨立 `TAP` 層），原生支援 **瞬時切層 `MO(0..10)`** 與 **單按鎖定 `TG(0..10)`**、全 11 層跨層防卡鍵、SPI Flash 斷電記憶，USB 與 BLE 皆完整支援。
-3. **全域硬體 11 層頂排常亮指示（Global Row-0 Layer HUD）**：無論切換至**哪一套燈效**（所有創意燈效、純白靜態、極簡純層級燈、或原廠動態燈效），頂排按鍵皆即時常亮顯示目前所在層數（**Layer 0=`Esc`、Layer 1=`1`、Layer 2=`2` … Layer 9=`9`、Layer 10=`0`**），具備智慧高對比反色與 0-frame 延遲零殘影復原機制。
-4. **7 套全新 ARMv6-M 即時運算／按鍵互動創意 RGB 燈效 + 極簡純層級燈**：自動取代原廠 6 組重複純色靜態燈（紅／黃／綠／青／藍／紫），保留純淨靜態白光與精選原廠動態燈效，並附帶**零依賴純 Python 互動式網頁改鍵與燈效模擬器 (`ap2d_studio.py`)** 與安全 IAP 燒錄器。
+1. **QMK 等級滾鍵防誤觸雙功引擎（Rollover-Safe Dual-Role `TAP + MO(FN)` Anti-Misfire，v4 新增）**：徹底根除原廠 3.08 將空白鍵（或 `Esc`）設為「輕點 `Space`／長按 `MO(FN2)`」時，快速打字滾鍵瞬間誤觸 `FN2`（甚至把 `" 1"` 誤觸成藍芽切機 `FN2+1`）的架構缺陷！同時補上 KeyMatrix 掃描 **Break-Before-Make**（先拉低前欄再拉高當前欄＋電容穩定延遲）、修正每 10.9 分鐘發生一次的 **16-bit SysTick 溢位**、並將 TAP 脈寬自 50 ms 優化至 **12 ms**（消除快速連點吞鍵）。
+2. **全 11 層板載巨集引擎 + 網頁巨集編輯器（11-Layer Onboard Macro Studio，v4 新增）**：逆向相容原廠 Hexcore Link Liana `0x30` 巨集協定，並突破原廠僅 5 層限制擴展至**全部 11 層（`0..10`）**；同時修復原廠 `Thread Macro Driver` 在 Priority 6 遇空 Flash (`0xFF`) 或未終止巨集時的**整機無限死迴圈當機 Bug**、修復空層中止載入 Bug、修復清除巨集未還原鍵位與存鍵位覆蓋巨集等缺陷；於 `ap2d_studio.py` 提供完整**即時按鍵錄製、組合鍵產生器、文字轉巨集、步驟時間軸編輯、11 層視覺綁定與 JSON 匯出入**。
+3. **原廠 3.08 全棧（USB + BLE 5.0 + RTOS）13 項底層缺陷與效能瓶頸徹底修復**：根除 **Linux 有線模式 `FN2+8` 電量顯示卡死**、**有線模式隨機整機凍結（USB EP2/EP4/EP5 無限自旋死鎖）**、**藍芽 BLE `FN2+1..4` 配對／切機堆疊垃圾損毀封包**、**藍芽 `Thread Uart` Priority-5 100% CPU 忙等（以事件驅動消除 ~2,630× 浪費週期）**、**BLE／協定環形緩衝區競態與 off-by-one 丟包**、**共用 Liana TX `0x20002374` 搶佔覆寫**、**5 個 RTOS 執行緒堆疊溢位**、**SPI0 PDMA 競態**、**全 5 種系統提示燈退出殘影**、**`TG→TG` 跨層卡鍵**。
+4. **11 層板載鍵位架構 + 全域硬體頂排層級指示燈（Global Row-0 Layer HUD）**：`TOP + FN1..FN9 + TAP` 共 11 層（`MO`/`TG` 雙支援），在所有燈效上皆常駐頂排常亮指示（**Layer 0=`Esc`、1..9=`1..9`、10=`0`**）。
+5. **7 套全新 25 fps ARMv6-M 創意互動 RGB 燈效 + 零依賴 Web Studio (`ap2d_studio.py`)**：取代 6 組重複單色，平均 CPU 佔用僅 **0.29%–0.79%**。
 
 ![ARMv6-M Emulated RGB Effects and Global 11-Layer Row-0 Indicator](docs/rgb_effects_contact_sheet.png)
 > 上圖直接執行改造後韌體機器碼（讀取 HT32F52352 `0x20000530` 5×14 RGB Framebuffer）所擷取之 9 列 × 4 欄預覽：由左至右依序切換 **`Layer 0 (Esc)` → `Layer 1 (1)` → `Layer 4 (4)` → `Layer 10 (0)`**。
@@ -36,6 +37,9 @@
 | **11** | **SPI0 匯流排競態** | Prio 9 亮度命令 `0x01228E` 未等 Prio 3 燈效 PDMA CH1 完成即拉低 CS `0x31`。 | **Hook 23 (`0x01229A`)**：拉低 CS 前等待 `TXDMAE==0 && SR.BUSY==0`。 |
 | **12** | **跨層防卡鍵** | `TG(La) → TG(Lb)` 直接切層放鍵時 Site B (`0x00663A`) 跳過釋放舊層按鍵。 | **Site B 升級 (`0x00663A`)**：每次 key-up 掃描 11 層遮罩並避開 `layer == active_layer` 重複釋放。 |
 | **13** | **RGB 效能與幀率** | 實測 `SysTick = 100 Hz`、`Thread Animiate Driver = 50 Hz`，原分頻僅 6.25 fps 且首幀延遲。 | 全部 7 套創意燈效升級為奇數 tick **順滑 25 fps**（首幀 0 延遲，單幀僅 `59–158 µs`，48 MHz CPU 平均佔用 **0.29%–0.79%**）。 |
+| **14** | **空白鍵雙功防誤觸** | 原廠 `Thread KeyMatrix (0x00A640..0x00A694)` 對同時具 `MO(FN)` 與 `TAP` 的雙功鍵（如空白鍵＝Tap `Space`/Hold `FN2`）**於按下第 0 ms 立即切換至 `FN2`**，高速打字滾鍵（如 `Space↓→W↓→Space↑→W↑` 或 `Space↓→1↓→Space↑`）必然誤觸 `FN2+W`/`FN2+1` 並吞掉空白鍵；且每 10.9 分鐘發生 16-bit SysTick 溢位。 | **Hooks 31a–31d (`0x00A63C`, `0x00670E`, `0x0065A8`, `0x0068DC`, `0x0069D2`)**：全新 **QMK 等級 Rollover-Safe Dual-Role 狀態機 (`0x20001440`)**——延遲切層、4 事件 FIFO 緩衝、精準區分快速滾鍵／巢狀滾鍵／前字尾釋放 vs 刻意長按 (`>= tap_term`) 與 Permissive Hold 組合鍵 (`>= max(80ms, tap_term/2)`)、同步保護藍芽鍵 `1..4`、修正 `uxth` 16-bit 溢位、並保留 `TG` 層狀態。 |
+| **15** | **矩陣掃描串擾與 TAP 吞鍵** | `0x007152` 先拉高新欄才拉低舊欄（Make-Before-Break）且 0 ns 穩定時間；`0x007DC8` TAP 脈寬高達 50 ms，快速連打雙空白會因 `tap_busy==1` 被靜默丟棄。 | **Hooks 32–33 (`0x007152`, `0x007DC8`)**：改為標準 **Break-Before-Make**（先拉低前欄＋80 ns 放電→拉高當前欄＋170 ns 穩定→掃描）＋TAP 脈寬縮減至 **12 ms**（4.2× 更快回復）。 |
+| **16** | **11 層巨集與 Prio-6 死當修復** | 原廠巨集僅載入 Layers `0..4`，任一空層 (`0xFF`) 在 `0x0079E8` 直接中止載入其餘層；`Thread Macro Driver (0x007AFE/0x007B12)` 遇空 Flash `0xFF` 或未終止巨集會漏跳出迴圈於 **Priority 6 永久死鎖整顆鍵盤**；清除巨集未即時還原鍵位；存鍵位會覆蓋 RAM 中的巨集碼。 | **Hooks 11, 34–37**：擴充至**全 11 層 (`0..6 @ 0x20100..0x207FF`、`7..10 @ 0x20C00..0x20FFF`，完全不碰 `0x20800` 偏移表)**、修復空層中止與 Priority-6 死鎖、`clearMacro` 即時重載原鍵位、存鍵位自動重套巨集。 |
 
 ---
 
@@ -56,7 +60,7 @@
 | **9** | `FN8` | `0xA0C9` | `0xA0D9` | **`9`** (`col 9`) |
 | **10** | `FN9` | `0xA0CA` | `0xA0DA` | **`0`** (`col 10`) |
 
-- **100% 原廠功能保留**：USB 1000Hz NKRO、BLE 5.0 4 裝置連線與配對 (`FN2+1..4`)、RGB 開關 (`FN2+0`) 與亮度調節 (`FN2+-/=`)、電量指示 (`FN2+8`)、CapsLock 指示燈、IMU 手把模式 (`0xA002`)、TAP 層、Magic FN、巨集 Macro (Layers 0–6)、USB/BLE 休眠喚醒。
+- **100% 原廠功能保留並強化**：USB 1000Hz NKRO、BLE 5.0 4 裝置連線與配對 (`FN2+1..4`)、RGB 開關 (`FN2+0`) 與亮度調節 (`FN2+-/=`)、電量指示 (`FN2+8`)、CapsLock 指示燈、IMU 手把模式 (`0xA002`)、滾鍵防誤觸 TAP 層、Magic FN、**全 11 層板載巨集 Macro (Layers 0–10)**、USB/BLE 休眠喚醒。
 
 ### 2. Global Row-0 11-Layer Hardware Indicator (Hook 13 @ `0x00E536`)
 - **全燈效常駐運作**：包裝 `led_frame_tick (0x00E488)` 唯一呼叫點 `0x00E536`（位於所有系統提示燈之後），對全部創意燈效與原廠燈效一致生效。
@@ -90,14 +94,19 @@ cd OpenAnnePro2D
 sudo cp 70-annepro2d.rules /etc/udev/rules.d/70-annepro2d.rules
 sudo udevadm control --reload-rules && sudo udevadm trigger
 
-# 2. 偵測鍵盤、備份鍵位、燒錄 v3 穩定整合韌體 & 安裝 15 組燈效
+# 2. 偵測鍵盤、備份鍵位與巨集、燒錄 v4 整合韌體 & 安裝 15 組燈效
 python3 ap2d_studio.py info
 python3 ap2d_studio.py backup-keymap -n 11 -o my_keymap_backup.json
+python3 ap2d_studio.py read-macros -o my_macros_backup.json
 python3 ap2d_studio.py flash
 python3 ap2d_studio.py install-lights
 
-# 3. 開啟視覺化 11 層改鍵與 RGB 燈效模擬器（http://127.0.0.1:8765/）
+# 3. 開啟視覺化 11 層改鍵、板載巨集編輯器與 RGB 燈效模擬器（http://127.0.0.1:8765/）
 python3 ap2d_studio.py gui
+
+# 4. 透過 CLI 管理板載巨集與 TAP/Hold 防誤觸門檻（ms）
+python3 ap2d_studio.py tap-timeout 200
+python3 ap2d_studio.py write-macros my_macros_backup.json
 ```
 
 **隨時一鍵還原原廠 3.08**（IAP Bootloader `0x0000–0x3DFF` 絕不更動）：藍牙開關切 OFF → 按住 `Esc` 重插 USB → `python3 ap2d_studio.py flash --stock`。
@@ -111,28 +120,30 @@ Target Hardware: **Holtek HT32F52352** (ARMv6-M Cortex-M0+, 128 KB Internal Flas
 | Memory Region | Address Range | Size | Purpose |
 | :--- | :--- | :---: | :--- |
 | **IAP Bootloader** | `0x00000000 – 0x00003DFF` | 15.5 KB | **Untouched** (hardware recovery always available via holding `Esc`) |
-| **Stock 3.08 App** | `0x00004000 – 0x00013A73` | 64,116 B | Only **298 bytes** surgically patched across 30 verified hooks |
-| **Patch Code Cave** | `0x00014000 – 0x000156CF` | 5,840 B | 11-layer + USB/BLE stability + atomic ringbuf + 7×25fps RGB + HUD (>42 KB Flash free) |
+| **Stock 3.08 App** | `0x00004000 – 0x00013A73` | 64,116 B | Only **401 bytes** (`0.62%`) surgically patched across 37 verified hooks |
+| **Patch Code Cave** | `0x00014000 – 0x00015CAB` | 7,340 B | 11-layer + Dual-Role anti-misfire + 11-layer Macros + USB/BLE stability + 7×25fps RGB + HUD (>41.8 KB Flash free) |
 | **11-Layer `pressed_mask`** | `0x200012A8 – 0x20001315` | 110 B | Relocated into freed old keymap `.bss` |
 | **`RGB_STATE`** | `0x20001318 – 0x2000142F` | 280 B | Persistent physics state for creative RGB engines |
 | **`LAYER_IND_STATE`** | `0x20001430 – 0x20001437` | 8 B | Global Row-0 overlay save/restore state |
-| **`SYS_PATCH_FLAGS`** | `0x20001438 – 0x2000143B` | 4 B | `+0`: EP2 self-heal, `+1`: 5-overlay exit flag, `+2`: `0x20002374` atomic TX lock (`208 B` spare) |
+| **`SYS_PATCH_FLAGS`** | `0x20001438 – 0x2000143B` | 4 B | `+0`: EP2 self-heal, `+1`: 5-overlay exit flag, `+2`: `0x20002374` atomic TX lock |
+| **`DUAL_ROLE_STATE`** | `0x20001440 – 0x2000145B` | 28 B | Rollover-safe `TAP + MO(FN)` state machine + 4-event FIFO (`176 B` still spare before `0x2000150C`) |
 | **Expanded RTOS Stacks** | `0x20002A20 – 0x200031FF` | 2,016 B | `Keyboard 448 B` · `Protocl 448 B` · `Tap 416 B` · `Animate 384 B` · `Misc 320 B` |
 | **MSP Boot & ISR Stack** | `0x20003200 – 0x20003417` | 536 B | Pure interrupt/boot stack (deepest ISR 152 B; triple-nested 384 B) |
 | **Keil Heap** | `0x20003418 – 0x20003A17` | 1,536 B | Stock dynamic heap (100% untouched) |
 | **Relocated `keymap_ram`** | `0x20003A18 – 0x20003F55` | 1,342 B | 11 layers × 61 keys × 2 B (`166 B` guard before IAP magic @ `0x20003FFC`) |
 | **SPI Flash Sector 2** | `0x002000 – 0x002AFF` | 2,816 B | 11 layers × 256 B/slot (`122 B keymap + 2 B XOR 0x55AA checksum`) |
 | **SPI Flash Lights** | `0x010000 – 0x010FFF` | 4 KB | Curated 15-effect lighting playlist (`190 B` payload via `cmd=0x20/0x02`) |
+| **SPI Flash Macros** | `0x020000 – 0x02FFFF` | 64 KB | `0x20000`: count · `0x20100..0x207FF`: L0..6 maps · `0x20800..0x20BFF`: offsets · `0x20C00..0x20FFF`: L7..10 maps · `0x21000+`: Macro bytecode + UTF-16BE names |
 
 ---
 
 ## Build & Verify from Source
 
 ```bash
-# 1. 從原廠 3.08 決定性重建 v3 穩定整合韌體
+# 1. 從原廠 3.08 決定性重建 v4 整合韌體
 python3 patch_ap2d_11layers.py
 
-# 2. 執行 39 項 ARMv6-M 實體機器碼模擬（含 USB + BLE 5.0 + 並發鎖 + 環形緩衝區 + 燈效/HUD + 硬體陷阱）
+# 2. 執行 48 項 ARMv6-M 實體機器碼模擬（含滾鍵防誤觸 + 11 層巨集 + USB + BLE 5.0 + 並發鎖 + 燈效/HUD）
 python3 verify_patch_emu.py
 ```
 
@@ -140,7 +151,7 @@ python3 verify_patch_emu.py
 | File | Size | SHA-256 |
 | :--- | :---: | :--- |
 | `firmware/stock/annepro2_discovery_KEY_APP.bin` (Stock 3.08) | `64,116 B` | `ab7a91fe4150b18face32df40cb122b8fa95e4821ebeac63927b60ca6f69f7c1` |
-| `annepro2_discovery_KEY_APP_3.08_11layers.bin` (v3 Patched 11-Layer + HUD + 25fps RGB + USB/BLE Stability) | `71,376 B` | `59857296b10297ab2e27a38a52df52f036ef527670f3a59bb611ac0e578236da` |
+| `annepro2_discovery_KEY_APP_3.08_11layers.bin` (v4 Patched 11-Layer + Anti-Misfire + 11-Layer Macros + HUD + 25fps RGB + USB/BLE Stability) | `72,876 B` | `ee5018820b641b308c9080ee8212727b6125195820e634214a983f3fe41dfd30` |
 
 ---
 

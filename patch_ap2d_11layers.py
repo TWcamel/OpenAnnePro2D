@@ -48,6 +48,17 @@ MAX_LAYER = NUM_LAYERS - 1
 KEYMAP_RAM_NEW = 0x20003A18  # 1342 B -> 0x20003A18..0x20003F55 (166 B free before 0x20003FFC)
 PRESSED_MASK_NEW = 0x200012A8  # 110 B -> 0x200012A8..0x20001315 (old freed keymap_ram in .bss)
 SYS_PATCH_FLAGS = 0x20001438  # 4 B -> +0: ep2_timed_out, +1: overlay_was_active, +2: liana_tx_lock, +3: rsvd
+DUAL_ROLE_STATE = 0x20001440  # 28 B -> Rollover-safe TAP+MO(FN) state machine & 4-event FIFO (freed .bss)
+# DUAL_ROLE_STATE layout:
+#   +0x00: uint8  state (0=IDLE, 1=PENDING, 2=HOLD_ACTIVE)
+#   +0x01: uint8  d_col (0..13)
+#   +0x02: uint8  d_row (0..4)
+#   +0x03: uint8  q_count (0..4)
+#   +0x04: uint16 d_press_tick (10ms SysTick)
+#   +0x06: uint16 d_mo_kc (e.g. 0xA0C2 for MO(FN2))
+#   +0x08: uint8  replaying (0/1)
+#   +0x09: uint8  d_prev_layer (active_layer saved when entering HOLD_ACTIVE)
+#   +0x0C..0x1B: uint32 q[4] = col | (row<<8) | (pressed<<16) | (src<<24)  [src: 0=norm, 1=bt_down, 2=bt_up]
 
 # Expanded FreeRTOS static stacks placed in verified unused bottom of 2,560-B MSP stack (0x20002A18..0x20003417)
 # Eliminates EVERY stack overflow/0-margin risk across ALL 12 FreeRTOS tasks while keeping 536 B MSP ISR stack!
@@ -666,25 +677,876 @@ def build_patch_code():
     a.pop([4], pc=True)
 
     # ------------------------------------------------------------------
-    # 9. patch_macro_pre(r0=layer, r1=row, r2=col) (called from 0x007A6C)
-    #    - Original macro SPI flash map (0x20100..0x207FF) holds 7 layers (0..6).
-    #    - Sets r3 = col, r4 = 0x20002894 (as expected by 0x007A7A..0x007AAC).
-    #    - Returns r2 = 0 (proceed to 0x007A7A) if layer < 7 and [0x20002894] != 1,
-    #      else r2 = 1 (abort cleanly to 0x007A76 return 0).
+    # 9. 11-Layer Macro Flash Layout Helper & Hooks (Hooks 11, 34, 35, 36, 37)
+    #    Sector 0x20000 (4096 B) exact layout:
+    #      0x20000..0x200FF : macro_count (uint16_le)
+    #      0x20100..0x207FF : Layers 0..6 Macro Maps (70 B + 1 B XOR each; 100% stock!)
+    #      0x20800..0x20BFF : Macro Offset Table (uint32_le[id], up to 255 macros; 100% stock!)
+    #      0x20C00..0x20FFF : Layers 7..10 Macro Maps (70 B + 1 B XOR each; unused top 1 KB!)
+    #    Fixes Stock Macro Bugs:
+    #      - Expands onboard Macros from 5 layers -> ALL 11 layers (0..10)
+    #      - Fixes 0x0079E8 aborting remaining layers when any layer map is empty (0xFF)
+    #      - Fixes 0x007AFE/0x007B12 Priority-6 infinite hang on erased/unterminated macro!
+    #      - Reloads keymap on clearMacro (0x007C4E) and re-overlays macros on keymap save (0x007F74)
     # ------------------------------------------------------------------
-    a.label("patch_macro_pre")
-    a.mov_r(3, 2)              # r3 = col
-    a.ldr_lit(4, 0x20002894)   # r4 = macro_state ptr
+    a.label("patch_macro_map_addr")
+    # Input: r0 = layer (0..10); Output: r0 = SPI flash addr (or 0 if layer > 10)
+    a.uxtb(0, 0)
     a.cmp_i(0, 7)
-    a.bcc("hs", "macro_abort")
-    a.ldrb_i(2, 4, 0)
-    a.cmp_i(2, 1)
-    a.bcc("eq", "macro_abort")
-    a.movs_i(2, 0)
+    a.bcc("hs", "mma_hi")
+    a.lsls_i(0, 0, 8)
+    a.ldr_lit(1, 0x00020100)
+    a.adds_r(0, 0, 1)
     a.bx_lr()
-    a.label("macro_abort")
+    a.label("mma_hi")
+    a.cmp_i(0, NUM_LAYERS)
+    a.bcc("hs", "mma_bad")
+    a.subs_i3(0, 0, 7)
+    a.lsls_i(0, 0, 8)
+    a.ldr_lit(1, 0x00020C00)
+    a.adds_r(0, 0, 1)
+    a.bx_lr()
+    a.label("mma_bad")
+    a.movs_i(0, 0)
+    a.bx_lr()
+
+    a.label("patch_trigger_macro_lookup")
+    # Called from 0x007A6E: r0=layer, r1=row, r2=col, r3=&macro_id_out
+    # Sets r4=0x20002894; returns r0=1 (proceed to 0x007A92) or 0 (abort)
+    a.push([5, 6, 7], lr=True)
+    a.ldr_lit(4, 0x20002894)
+    a.ldrb_i(5, 4, 0)
+    a.cmp_i(5, 1)
+    a.bcc("eq", "tml_abort")       # macro already running
+    a.mov_r(5, 1)                  # save row
+    a.mov_r(6, 2)                  # save col
+    a.mov_r(7, 3)                  # save &macro_id_out
+    a.bl("patch_macro_map_addr")
+    a.cmp_i(0, 0)
+    a.bcc("eq", "tml_abort")       # layer > 10
+    # addr = map_base + row*14 + col
+    a.lsls_i(1, 5, 3)
+    a.subs_r(1, 1, 5)
+    a.lsls_i(1, 1, 1)              # row * 14
+    a.adds_r(1, 1, 6)              # row*14 + col
+    a.adds_r(1, 0, 1)              # r1 = spi_addr
+    a.mov_r(0, 7)                  # r0 = &macro_id_out
+    a.movs_i(2, 1)                 # len = 1
+    a.bl(0x008DA8)                 # spi_read
+    a.movs_i(0, 1)
+    a.pop([5, 6, 7], pc=True)
+    a.label("tml_abort")
+    a.movs_i(0, 0)
+    a.pop([5, 6, 7], pc=True)
+
+    a.label("patch_read_macro_map_do")
+    # Called from 0x008B94: r1=layer, r4=dst_buf(70 B)
+    a.push([5], lr=True)
+    a.mov_r(0, 1)
+    a.bl("patch_macro_map_addr")
+    a.cmp_i(0, 0)
+    a.bcc("eq", "rmm_fill_ff")
+    a.mov_r(1, 0)                  # spi_addr
+    a.mov_r(0, 4)                  # dst
+    a.movs_i(2, 0x46)              # 70 bytes
+    a.bl(0x008DA8)
+    a.pop([5], pc=True)
+    a.label("rmm_fill_ff")
+    a.mov_r(0, 4)
+    a.movs_i(1, 0x46)
+    a.movs_i(2, 0xFF)
+    a.bl(0x00642C)                 # memset(dst, 70, 0xFF)
+    a.pop([5], pc=True)
+
+    a.label("patch_write_macro_map_do")
+    # Called from 0x008BBE: r0=layer, r1=cursor_ptr(0x200029D8), r2=chunk_len, r3=payload_ptr
+    a.push([4, 5, 6], lr=True)
+    a.mov_r(4, 1)                  # cursor_ptr
+    a.mov_r(5, 2)                  # chunk_len
+    a.mov_r(6, 3)                  # payload_ptr (data starts at r6+1)
+    a.bl("patch_macro_map_addr")
+    a.cmp_i(0, 0)
+    a.bcc("eq", "wmm_done")        # ignore invalid layer > 10 safely!
+    a.ldrh_i(1, 4, 0)              # cursor
+    a.adds_r(4, 0, 1)              # r4 = spi_addr = map_base + cursor
+    a.bl(0x0088FC)                 # spi_wake
+    a.adds_i3(0, 6, 1)             # src = payload_ptr + 1
+    a.mov_r(1, 4)                  # spi_addr
+    a.mov_r(2, 5)                  # len
+    a.bl(0x0088D8)                 # spi_write
+    a.label("wmm_done")
+    a.pop([4, 5, 6], pc=True)
+
+    a.label("patch_clear_macro_finish")
+    # Hook 37a @ 0x007C5E: erase 0x20000, then immediately reload keymap & special keys!
+    a.push([4], lr=True)
+    a.bl(0x0088C6)                 # spi_erase(0x20000)
+    a.bl(0x007742)                 # init_keymap -> restores underlying keys from 0x2000!
+    a.bl(0x007000)
+    a.bl(0x00775C)                 # scan_special_keys
+    a.pop([4], pc=True)
+
+    a.label("patch_keymap_save_finish")
+    # Hook 37b @ 0x007F74: scan_special_keys, then re-overlay active onboard macros!
+    a.push([4], lr=True)
+    a.bl(0x00775C)                 # scan_special_keys
+    a.bl(0x007980)                 # load_macros_into_keymap (all 11 layers!)
+    a.pop([4], pc=True)
+
+    a.flush_pool()
+
+    # ------------------------------------------------------------------
+    # 9b. Rollover-Safe Dual-Role TAP + MO(FN) Anti-Misfire Engine (Hooks 31-32)
+    #     Eliminates accidental FN2 activation on rapid Spacebar typing/rollover
+    #     (and protects ALL dual-role TAP+MO keys: Spacebar, Esc, FN2, etc.)!
+    #
+    #     - Never switches active_layer on key-down for (flags & 0x03) == 0x03 keys.
+    #     - Fast single tap (< tap_term): emits TAP key cleanly, zero FN2 / HUD flicker.
+    #     - Fast typing rollover (Space↓ -> K↓ -> Space↑ -> K↑):
+    #         emits Space↓ -> Space↑ -> K↓ on Layer 0 in exact FIFO order!
+    #     - Fast nested rollover (Space↓ -> K↓ -> K↑ -> Space↑, K↑ < min_chord):
+    #         emits Space↓ -> Space↑ -> K↓ -> K↑ on Layer 0!
+    #     - Trailing previous-word release (O↓ -> Space↓ -> O↑ -> Space↑):
+    #         O↑ passes straight through without falsely triggering Permissive Hold!
+    #     - Intentional fast chord (Space↓ -> K↓ -> K↑ with elapsed >= min_chord):
+    #         Permissive Hold activates FN2 and executes FN2+K immediately!
+    #     - Intentional Hold (Space↓ held >= tap_term):
+    #         Activates FN2 cleanly, replays any buffered keys on FN2, restores
+    #         d_prev_layer on release!
+    #     - Protects BT keys 1..4 (flags & 0x08) too: typing " 1" never switches BT!
+    #     - Fixes stock 16-bit SysTick wraparound bug (every 10.9 min) in KeyMatrix!
+    # ------------------------------------------------------------------
+
+    # Helper: patch_km_fn_tap (Hook 31a @ 0x00A63C inside Thread KeyMatrix Driver)
+    # In : r1 = changed (0/1), r2 = flags, r4 = normal_flag (in/out), r5 = 1, r6 = key+0xA
+    # Out: r0 = now_tick, r4 = updated normal_flag; preserves r5, r6, r7!
+    a.label("patch_km_fn_tap")
+    a.push([5, 6, 7], lr=True)     # 16 B = 8-byte aligned
+    a.mov_r(7, 2)                  # r7 = flags
+    a.mov_r(3, 1)                  # r3 = changed (temp before bl 0x0090B4)
+    # Step 1: BT bit 3 (0x08) edge flag handling (exact stock 0x00A664..0x00A676)
+    a.cmp_i(3, 0)
+    a.bcc("eq", "km_bt_done")
+    a.movs_i(0, 0x08)
+    a.tst(7, 0)
+    a.bcc("eq", "km_bt_done")
+    a.ldrb_i(0, 6, 5)
+    a.movs_i(1, 0x40)
+    a.orrs(0, 1)
+    a.movs_i(1, 0x02)
+    a.bics(0, 1)
+    a.strb_i(0, 6, 5)
+    a.label("km_bt_done")
+    # Save changed into bit 7 of r7? Wait: flags only uses bits 0,1,3 -> use r7 bit 7!
+    a.cmp_i(3, 0)
+    a.bcc("eq", "km_get_now")
+    a.movs_i(0, 0x80)
+    a.orrs(7, 0)                   # r7 bit 7 = changed!
+    a.label("km_get_now")
+    a.bl(0x0090B4)                 # r0 = now_tick (uint16)
+    a.mov_r(5, 0)                  # r5 = now_tick
+
+    # Check (flags & 0x03)
+    a.movs_i(0, 0x03)
+    a.ands(0, 7)
+    a.cmp_i(0, 0x03)
+    a.bcc("eq", "km_dual")
+    a.cmp_i(0, 0x01)
+    a.bcc("eq", "km_pure_fn")
+    a.cmp_i(0, 0x02)
+    a.bcc("eq", "km_pure_tap")
+    a.b("km_ret")
+
+    # ---- Branch 1: Dual-Role TAP + MO(FN) ((flags & 0x03) == 0x03) ----
+    a.label("km_dual")
+    a.movs_i(0, 0x80)
+    a.tst(7, 0)
+    a.bcc("eq", "km_dual_steady")
+    # Edge (down or up): clear 0x02, set 0x10; if down -> set 0x20, else -> clear 0x20
+    a.ldrb_i(0, 6, 5)
+    a.movs_i(1, 0x02)
+    a.bics(0, 1)
+    a.movs_i(1, 0x10)
+    a.orrs(0, 1)
+    a.movs_i(1, 0x01)
+    a.tst(0, 1)
+    a.bcc("eq", "km_dual_up")
+    a.movs_i(1, 0x20)
+    a.orrs(0, 1)
+    a.b("km_dual_fire")
+    a.label("km_dual_up")
+    a.movs_i(1, 0x20)
+    a.bics(0, 1)
+    a.label("km_dual_fire")
+    a.strb_i(0, 6, 5)
+    a.movs_i(0, 0x04)
+    a.bl(0x007D20)                 # notify Thread Keyboard Driver (event 0x04 -> 0x00670E)
+    a.b("km_ret")
+
+    a.label("km_dual_steady")
+    # Still held and armed for TAPPING_TERM timeout? (state & 0x21) == 0x21
+    a.ldrb_i(0, 6, 5)
+    a.movs_i(1, 0x21)
+    a.ands(0, 1)
+    a.cmp_i(0, 0x21)
+    a.bcc("ne", "km_ret")
+    a.ldrb_i(1, 6, 1)
+    a.ldrb_i(2, 6, 2)
+    a.lsls_i(2, 2, 8)
+    a.orrs(1, 2)                   # down_tick
+    a.subs_r(1, 5, 1)
+    a.uxth(1, 1)                   # elapsed = (now - down_tick) & 0xFFFF (wraparound-safe!)
+    a.ldr_lit(0, 0x20001D14)
+    a.ldr_i(0, 0, 0x18)
+    a.ldr_lit(2, 0x0000023E)
+    a.adds_r(0, 0, 2)
+    a.ldrh_i(2, 0, 0)              # tap_time (e.g. 20 = 200ms)
+    a.cmp_r(1, 2)
+    a.bcc("lo", "km_ret")          # elapsed < tap_time -> keep waiting
+    # TAPPING_TERM reached! Disarm 0x20, set 0x10, send event 0x04 to promote to HOLD!
+    a.ldrb_i(0, 6, 5)
+    a.movs_i(1, 0x20)
+    a.bics(0, 1)
+    a.movs_i(1, 0x10)
+    a.orrs(0, 1)
+    a.strb_i(0, 6, 5)
+    a.movs_i(0, 0x04)
+    a.bl(0x007D20)
+    a.b("km_ret")
+
+    # ---- Branch 2: Pure FN Key ((flags & 0x03) == 0x01) ----
+    a.label("km_pure_fn")
+    a.movs_i(0, 0x80)
+    a.tst(7, 0)
+    a.bcc("eq", "km_pfn_chk")
+    a.ldrb_i(0, 6, 5)
+    a.movs_i(1, 0x10)
+    a.orrs(0, 1)
+    a.movs_i(1, 0x02)
+    a.bics(0, 1)
+    a.strb_i(0, 6, 5)
+    a.label("km_pfn_chk")
+    a.ldrb_i(0, 6, 5)
+    a.movs_i(1, 0x10)
+    a.tst(0, 1)
+    a.bcc("eq", "km_ret")
+    a.movs_i(0, 0x04)
+    a.bl(0x007D20)
+    a.b("km_ret")
+
+    # ---- Branch 3: Pure TAP Key ((flags & 0x03) == 0x02, e.g. RShift/Up, RCtrl/Right) ----
+    a.label("km_pure_tap")
+    a.movs_i(0, 0x80)
+    a.tst(7, 0)
+    a.bcc("eq", "km_pt_chk")
+    a.ldrb_i(0, 6, 5)
+    a.movs_i(1, 0x20)
+    a.orrs(0, 1)
+    a.movs_i(1, 0x02)
+    a.bics(0, 1)
+    a.strb_i(0, 6, 5)
+    a.label("km_pt_chk")
+    a.ldrb_i(0, 6, 5)
+    a.movs_i(1, 0x20)
+    a.tst(0, 1)
+    a.bcc("eq", "km_ret")
+    # Compute down_tick & elapsed (unsigned 16-bit wraparound-safe!)
+    a.ldrb_i(1, 6, 1)
+    a.ldrb_i(2, 6, 2)
+    a.lsls_i(2, 2, 8)
+    a.orrs(1, 2)                   # r1 = down_tick
+    a.ldr_lit(0, 0x20001D14)
+    a.ldr_i(0, 0, 0x18)
+    a.ldr_lit(2, 0x0000023E)
+    a.adds_r(0, 0, 2)              # r0 = &tap_time; [r0+0x0C] = last_key_down_tick
+    a.ldrb_i(2, 6, 5)
+    a.movs_i(3, 0x01)
+    a.tst(2, 3)
+    a.bcc("eq", "km_pt_up")
+    # Still held: cancel TAP if elapsed > tap_time OR last_down != down_tick
+    a.subs_r(2, 5, 1)
+    a.uxth(2, 2)                   # elapsed
+    a.ldrh_i(3, 0, 0)              # tap_time
+    a.cmp_r(3, 2)
+    a.bcc("lo", "km_pt_cancel")    # tap_time < elapsed -> promote to hold
+    a.ldrh_i(3, 0, 0x0C)           # last_down
+    a.cmp_r(3, 1)
+    a.bcc("ne", "km_pt_cancel")
+    a.b("km_ret")
+    a.label("km_pt_up")
+    # Released: fire TAP if last_down == down_tick AND elapsed < tap_time
+    a.ldrh_i(3, 0, 0x0C)
+    a.cmp_r(3, 1)
+    a.bcc("ne", "km_pt_cancel")
+    a.subs_r(2, 5, 1)
+    a.uxth(2, 2)                   # elapsed
+    a.ldrh_i(3, 0, 0)              # tap_time
+    a.cmp_r(2, 3)
+    a.bcc("hs", "km_pt_cancel")
+    a.movs_i(0, 0x08)
+    a.bl(0x007D20)                 # fire TAP event 0x08!
+    a.movs_i(0, 0x08)
+    a.tst(7, 0)
+    a.bcc("eq", "km_ret")
+    a.ldrb_i(0, 6, 5)
+    a.movs_i(1, 0x40)
+    a.bics(0, 1)
+    a.strb_i(0, 6, 5)
+    a.b("km_ret")
+    a.label("km_pt_cancel")
+    a.ldrb_i(0, 6, 5)
+    a.movs_i(1, 0x20)
+    a.bics(0, 1)
+    a.movs_i(1, 0x02)
+    a.orrs(0, 1)
+    a.strb_i(0, 6, 5)
+    a.movs_i(4, 1)                 # normal_flag = 1
+    a.label("km_ret")
+    a.mov_r(0, 5)                  # return r0 = now_tick
+    a.pop([5, 6, 7], pc=True)
+
+    a.flush_pool()
+
+    # Helper: patch_dual_replay_queue(r0 = is_hold_mode (0=TAP/Layer0, 1=HOLD/FN))
+    # Replays DUAL_ROLE_STATE.q[0..q_count-1] cleanly with replaying=1.
+    a.label("patch_dual_replay_queue")
+    a.push([4, 5, 6, 7], lr=True)
+    a.mov_r(7, 0)                  # r7 = is_hold_mode
+    a.ldr_lit(4, DUAL_ROLE_STATE)
+    a.ldrb_i(5, 4, 3)              # r5 = q_count
+    a.cmp_i(5, 0)
+    a.bcc("eq", "drq_done")
+    a.movs_i(0, 0)
+    a.strb_i(0, 4, 3)              # q_count = 0
+    a.movs_i(0, 1)
+    a.strb_i(0, 4, 8)              # replaying = 1
+    a.movs_i(6, 0)                 # i = 0
+    a.label("drq_loop")
+    a.lsls_i(0, 6, 2)
+    a.adds_i8(0, 0x0C)
+    a.ldr_r(0, 4, 0)               # evt = q[i]
+    a.lsrs_i(1, 0, 24)             # r1 = src (0=norm, 1=bt_down, 2=bt_up)
+    a.lsls_i(0, 0, 8)
+    a.lsrs_i(0, 0, 8)              # r0 = pos (col | row<<8 | pressed<<16)
+    a.cmp_i(1, 0)
+    a.bcc("eq", "drq_norm")
+    a.cmp_i(7, 0)
+    a.bcc("eq", "drq_norm")        # on Layer 0 (TAP mode), BT keys 1..4 are normal keys '1'..'4'!
+    # HOLD mode + BT key (src=1 down or src=2 up): check if active layer maps to 0xA030..0xA037
+    a.push([0, 1])                 # save pos, src
+    a.mov_r(1, 0)
+    a.ldr_lit(2, 0x200026FA)
+    a.ldrb_i(0, 2, 0)              # active_layer
+    a.bl(0x007820)                 # kc = get_keycode(active_layer, pos)
+    a.uxtb(2, 0)
+    a.subs_i8(2, 0x30)
+    a.cmp_i(2, 8)
+    a.bcc("hs", "drq_bt_notbt")
+    # It IS a BT keycode 0xA030..0xA037!
+    a.pop([1, 2])                  # r1 = pos, r2 = src
+    a.cmp_i(2, 2)
+    a.bcc("ne", "drq_next")        # src=1 (down): wait for release/3s long-press (stock 0x68F4)
+    a.bl(0x0080F0)                 # src=2 (up): switch BT host (stock 0x69FE)!
+    a.b("drq_next")
+    a.label("drq_bt_notbt")
+    a.pop([0, 1])                  # restore pos
+    a.label("drq_norm")
+    a.bl(0x0065A4)                 # handle_key_event(pos)
+    a.bl(0x006A1A)                 # send_hid_report()
+    a.label("drq_next")
+    a.adds_i3(6, 6, 1)
+    a.cmp_r(6, 5)
+    a.bcc("lo", "drq_loop")
+    a.movs_i(0, 0)
+    a.strb_i(0, 4, 8)              # replaying = 0
+    a.label("drq_done")
+    a.pop([4, 5, 6, 7], pc=True)
+
+    # Helper: patch_dual_resolve_tap()
+    # Transitions PENDING -> IDLE, emits TAP keycode (sync if q_count>0 so exact FIFO order!),
+    # then replays buffered keys on Layer 0.
+    a.label("patch_dual_resolve_tap")
+    a.push([4, 5, 6, 7], lr=True)
+    a.ldr_lit(4, DUAL_ROLE_STATE)
+    a.movs_i(0, 0)
+    a.strb_i(0, 4, 0)              # state = IDLE
+    a.ldrb_i(5, 4, 1)              # d_col
+    a.ldrb_i(6, 4, 2)              # d_row
+    a.ldrb_i(7, 4, 3)              # q_count
+    # Pack pos = d_col | (d_row << 8)
+    a.lsls_i(1, 6, 8)
+    a.orrs(1, 5)
+    a.cmp_i(7, 0)
+    a.bcc("ne", "drt_sync")
+    # Pure single tap (no rolled-over keys): use stock 0x007E84 (resets sleep timer + 12ms Tap Driver!)
+    a.mov_r(0, 1)
+    a.bl(0x007E84)
+    a.pop([4, 5, 6, 7], pc=True)
+    a.label("drt_sync")
+    # Fast rollover! Reset sleep timer, emit TAP synchronously BEFORE replaying q[]!
+    a.push([1])                    # save pos
+    a.ldr_lit(0, 0x20002810)
+    a.bl(0x0086C2)                 # reset sleep timer (same as 0x007E88)
+    a.pop([1])
+    a.movs_i(0, 3)                 # Layer 3 (TAP)
+    a.bl(0x007820)                 # tap_kc = get_keycode(3, pos)
+    a.mov_r(7, 0)                  # r7 = tap_kc
+    a.lsrs_i(1, 7, 8)
+    a.cmp_i(1, 0xE0)
+    a.bcc("ne", "drt_not_macro")
+    a.movs_i(0, 3)
+    a.mov_r(1, 6)                  # row
+    a.mov_r(2, 5)                  # col
+    a.bl(0x007A6A)                 # trigger_macro(3, row, col)
+    a.b("drt_replay")
+    a.label("drt_not_macro")
+    a.cmp_i(7, 0)
+    a.bcc("eq", "drt_replay")
+    a.ldr_lit(1, 0x0000F000)
+    a.cmp_r(7, 1)
+    a.bcc("eq", "drt_replay")
+    # Emit TAP key-down + HID report, then TAP key-up + HID report -> guaranteed BEFORE rolled key!
+    a.mov_r(0, 7)
+    a.movs_i(1, 0)
+    a.bl(0x006F30)                 # press(tap_kc) + send_hid_report()
+    a.mov_r(0, 7)
+    a.movs_i(1, 0)
+    a.bl(0x006F54)                 # release(tap_kc) + send_hid_report()
+    a.label("drt_replay")
+    a.movs_i(0, 0)                 # is_hold_mode = 0 (Layer 0)
+    a.bl("patch_dual_replay_queue")
+    a.pop([4, 5, 6, 7], pc=True)
+
+    # Helper: patch_dual_resolve_hold()
+    # Transitions PENDING -> HOLD_ACTIVE, saves active_layer, activates MO(FN), replays q[] on FN!
+    a.label("patch_dual_resolve_hold")
+    a.push([4, 5], lr=True)
+    a.ldr_lit(4, DUAL_ROLE_STATE)
+    a.movs_i(0, 2)
+    a.strb_i(0, 4, 0)              # state = HOLD_ACTIVE
+    a.ldr_lit(1, 0x200026FA)
+    a.ldrb_i(0, 1, 0)
+    a.strb_i(0, 4, 9)              # d_prev_layer = current active_layer
+    # Call 0x0080F0(d_mo_kc, col | row<<8 | 1<<16)
+    a.ldrh_i(0, 4, 6)              # d_mo_kc
+    a.ldrb_i(1, 4, 1)              # d_col
+    a.ldrb_i(2, 4, 2)              # d_row
+    a.lsls_i(2, 2, 8)
+    a.orrs(1, 2)
     a.movs_i(2, 1)
-    a.bx_lr()
+    a.lsls_i(2, 2, 16)
+    a.orrs(1, 2)
+    a.bl(0x0080F0)                 # set_active_layer(FN)
+    a.movs_i(0, 1)                 # is_hold_mode = 1
+    a.bl("patch_dual_replay_queue")
+    a.pop([4, 5], pc=True)
+
+    a.flush_pool()
+
+    # Helper: patch_handle_fn_key (Hook 31b @ 0x00670E — replaces stock handle_fn_key)
+    # Scans all 5x14 keys for state bit 4 (0x10); handles both pure MO(FN) and dual-role TAP+MO(FN)!
+    a.label("patch_handle_fn_key")
+    a.push([4, 5, 6, 7], lr=True)
+    a.sub_sp(8)                    # [sp+0] = pos, [sp+4] = row
+    a.movs_i(0, 0)
+    a.str_sp(0, 4)                 # row = 0
+    a.label("hfk_row_loop")
+    a.movs_i(5, 0)                 # col = 0
+    a.label("hfk_col_loop")
+    a.ldr_lit(0, 0x200026C8)
+    a.ldr_i(0, 0, 0x34)            # keymatrix base
+    a.ldr_sp(1, 4)                 # row
+    a.lsls_i(2, 1, 3)
+    a.subs_r(2, 2, 1)
+    a.lsls_i(2, 2, 4)              # row * 112
+    a.adds_r(0, 0, 2)
+    a.lsls_i(2, 5, 3)              # col * 8
+    a.adds_r(4, 0, 2)              # r4 = key_entry (flags=@+0xA, state=@+0xF)
+    a.ldrb_i(6, 4, 0x0F)           # r6 = state
+    a.movs_i(0, 0x10)
+    a.tst(6, 0)
+    a.bcc("eq", "hfk_next_col")
+    # Clear state bit 4 (0x10)
+    a.bics(6, 0)
+    a.strb_i(6, 4, 0x0F)
+    a.movs_i(7, 1)
+    a.ands(7, 6)                   # r7 = pressed (0 or 1)
+    # Build pos = col | (row << 8) | (pressed << 16)
+    a.ldr_sp(1, 4)                 # row
+    a.lsls_i(1, 1, 8)
+    a.orrs(1, 5)
+    a.lsls_i(2, 7, 16)
+    a.orrs(1, 2)
+    a.str_sp(1, 0)                 # [sp+0] = pos
+    # Check flags & 0x03 == 0x03 (dual-role TAP+MO)?
+    a.ldrb_i(6, 4, 0x0A)           # r6 = flags
+    a.movs_i(0, 0x03)
+    a.ands(6, 0)
+    # Lookup keycode on current active_layer
+    a.ldr_lit(0, 0x200026FA)
+    a.ldrb_i(0, 0, 0)
+    a.bl(0x007820)                 # r0 = kc
+    a.mov_r(4, 0)                  # r4 = kc
+    # Check if kc is MO (0xA0C0..0xA0CA)
+    a.lsrs_i(1, 4, 8)
+    a.cmp_i(1, 0xA0)
+    a.bcc("ne", "hfk_not_mo")
+    a.uxtb(1, 4)
+    a.subs_i8(1, 0xC0)
+    a.cmp_i(1, NUM_LAYERS)
+    a.bcc("hs", "hfk_not_mo")
+    # It IS MO(0..10)! Is it dual-role (r6 == 3)?
+    a.cmp_i(6, 3)
+    a.bcc("eq", "hfk_dual")
+    # Pure non-TAP MO(FN): flush any pending dual-role key first, then instant stock 0x0080F0!
+    a.ldr_lit(2, DUAL_ROLE_STATE)
+    a.ldrb_i(0, 2, 0)
+    a.cmp_i(0, 1)
+    a.bcc("ne", "hfk_pure_go")
+    a.bl("patch_dual_resolve_tap")
+    a.label("hfk_pure_go")
+    a.mov_r(0, 4)
+    a.ldr_sp(1, 0)
+    a.bl(0x0080F0)
+    a.b("hfk_next_col")
+
+    a.label("hfk_not_mo")
+    # Key wasn't MO on current layer — only act if it's releasing our active dual-role key!
+    a.cmp_i(6, 3)
+    a.bcc("ne", "hfk_next_col")
+    a.label("hfk_dual")
+    a.ldr_lit(6, DUAL_ROLE_STATE)
+    a.ldrb_i(0, 6, 0)              # cur_state (0=IDLE, 1=PENDING, 2=HOLD)
+    a.ldr_sp(2, 4)                 # cur_row
+    a.cmp_i(7, 1)
+    a.bcc("ne", "hfk_dual_rel")
+    # --- Dual-role pressed == 1 (either fresh press OR TAPPING_TERM timeout!) ---
+    a.cmp_i(0, 1)
+    a.bcc("ne", "hfk_dual_chk_hold")
+    # Currently PENDING: same key -> TAPPING_TERM expired -> resolve as HOLD!
+    a.ldrb_i(1, 6, 1)              # d_col
+    a.cmp_r(1, 5)
+    a.bcc("ne", "hfk_dual_other_down")
+    a.ldrb_i(1, 6, 2)              # d_row
+    a.cmp_r(1, 2)
+    a.bcc("ne", "hfk_dual_other_down")
+    a.bl("patch_dual_resolve_hold")
+    a.b("hfk_next_col")
+    a.label("hfk_dual_other_down")
+    # Another dual-role key pressed while first was PENDING -> flush first as TAP!
+    a.bl("patch_dual_resolve_tap")
+    a.b("hfk_dual_start")
+    a.label("hfk_dual_chk_hold")
+    a.cmp_i(0, 2)
+    a.bcc("ne", "hfk_dual_start")
+    # Currently HOLD: if same key, ignore duplicate timeout event
+    a.ldrb_i(1, 6, 1)
+    a.cmp_r(1, 5)
+    a.bcc("ne", "hfk_dual_start")
+    a.ldrb_i(1, 6, 2)
+    a.cmp_r(1, 2)
+    a.bcc("eq", "hfk_next_col")
+    a.label("hfk_dual_start")
+    # Only start PENDING if kc is valid MO (0xA0C0..0xA0CA); else emit normal key!
+    a.lsrs_i(1, 4, 8)
+    a.cmp_i(1, 0xA0)
+    a.bcc("ne", "hfk_next_col")
+    a.movs_i(0, 1)
+    a.strb_i(0, 6, 0)              # state = PENDING
+    a.strb_i(5, 6, 1)              # d_col
+    a.ldr_sp(2, 4)
+    a.strb_i(2, 6, 2)              # d_row
+    a.movs_i(0, 0)
+    a.strb_i(0, 6, 3)              # q_count = 0
+    a.strh_i(4, 6, 6)              # d_mo_kc
+    a.bl(0x0090B4)
+    a.strh_i(0, 6, 4)              # d_press_tick = now
+    a.b("hfk_next_col")
+
+    # --- Dual-role pressed == 0 (RELEASED!) ---
+    a.label("hfk_dual_rel")
+    a.cmp_i(0, 0)
+    a.bcc("eq", "hfk_next_col")
+    a.ldrb_i(1, 6, 1)              # d_col
+    a.cmp_r(1, 5)
+    a.bcc("ne", "hfk_next_col")
+    a.ldrb_i(1, 6, 2)              # d_row
+    a.cmp_r(1, 2)
+    a.bcc("ne", "hfk_next_col")
+    a.cmp_i(0, 1)
+    a.bcc("ne", "hfk_dual_rel_hold")
+    # Released while PENDING -> IT WAS A TAP (or fast rollover)! Emit TAP + replay Layer 0!
+    a.bl("patch_dual_resolve_tap")
+    a.b("hfk_next_col")
+    a.label("hfk_dual_rel_hold")
+    # Released from HOLD_ACTIVE -> restore d_prev_layer cleanly!
+    a.movs_i(0, 0)
+    a.strb_i(0, 6, 0)              # state = IDLE
+    a.ldrb_i(0, 6, 9)              # d_prev_layer (0 normally, or TG layer!)
+    a.bl(0x006FB4)                 # set_active_layer(d_prev_layer)
+
+    a.label("hfk_next_col")
+    a.adds_i3(5, 5, 1)
+    a.cmp_i(5, 14)
+    a.bcc("lt", "hfk_col_loop")
+    a.ldr_sp(0, 4)
+    a.adds_i3(0, 0, 1)
+    a.str_sp(0, 4)
+    a.cmp_i(0, 5)
+    a.bcc("lt", "hfk_row_loop")
+    a.add_sp(8)
+    a.pop([4, 5, 6, 7], pc=True)
+
+    a.flush_pool()
+
+    # Helper: patch_dual_buffer_event(r0 = pos, r1 = src [0=norm, 1=bt_down, 2=bt_up])
+    # Returns r0 = 1 if event was consumed/handled by Dual-Role engine, 0 if caller should process normally!
+    a.label("patch_dual_buffer_event")
+    a.push([4, 5, 6, 7], lr=True)
+    a.ldr_lit(4, DUAL_ROLE_STATE)
+    a.ldrb_i(2, 4, 0)
+    a.cmp_i(2, 1)                  # state == PENDING?
+    a.bcc("ne", "dbe_pass")
+    a.ldrb_i(2, 4, 8)
+    a.cmp_i(2, 0)                  # replaying == 0?
+    a.bcc("ne", "dbe_pass")
+    a.mov_r(5, 0)                  # r5 = pos (col | row<<8 | pressed<<16)
+    a.mov_r(6, 1)                  # r6 = src
+    a.lsrs_i(7, 5, 16)
+    a.uxtb(7, 7)                   # r7 = pressed (0 or 1)
+    # Force pressed=0 if src==2, pressed=1 if src==1
+    a.cmp_i(6, 1)
+    a.bcc("ne", "dbe_chk_s2")
+    a.movs_i(7, 1)
+    a.label("dbe_chk_s2")
+    a.cmp_i(6, 2)
+    a.bcc("ne", "dbe_got_pr")
+    a.movs_i(7, 0)
+    a.label("dbe_got_pr")
+    a.cmp_i(7, 0)
+    a.bcc("eq", "dbe_is_up")
+
+    # ---- KEY-DOWN while DUAL_ROLE is PENDING ----
+    a.ldrb_i(2, 4, 3)              # q_count
+    a.cmp_i(2, 4)
+    a.bcc("hs", "dbe_q_full")
+    # Append evt = (pos & 0xFFFFFF) | (src << 24)
+    a.lsls_i(0, 5, 8)
+    a.lsrs_i(0, 0, 8)
+    a.lsls_i(1, 6, 24)
+    a.orrs(0, 1)
+    a.lsls_i(3, 2, 2)
+    a.adds_i8(3, 0x0C)
+    a.adds_r(3, 4, 3)
+    a.str_i(0, 3, 0)
+    a.adds_i3(2, 2, 1)
+    a.strb_i(2, 4, 3)
+    a.movs_i(0, 1)                 # consumed (buffered)!
+    a.pop([4, 5, 6, 7], pc=True)
+
+    a.label("dbe_q_full")
+    # Queue full (4 buffered events already): resolve as HOLD if elapsed >= tap_time, else TAP!
+    a.bl(0x0090B4)
+    a.ldrh_i(1, 4, 4)              # d_press_tick
+    a.subs_r(0, 0, 1)
+    a.uxth(0, 0)                   # elapsed
+    a.ldr_lit(1, 0x20001D14)
+    a.ldr_i(1, 1, 0x18)
+    a.ldr_lit(2, 0x0000023E)
+    a.adds_r(1, 1, 2)
+    a.ldrh_i(1, 1, 0)              # tap_time
+    a.cmp_r(0, 1)
+    a.bcc("lo", "dbe_full_tap")
+    a.bl("patch_dual_resolve_hold")
+    a.b("dbe_pass")                # let caller execute this new key on the now-active FN layer!
+    a.label("dbe_full_tap")
+    a.bl("patch_dual_resolve_tap")
+    a.b("dbe_pass")                # let caller execute this new key on Layer 0!
+
+    # ---- KEY-UP while DUAL_ROLE is PENDING ----
+    a.label("dbe_is_up")
+    # Check if matching (col, row) was pressed AFTER Space↓ (i.e. exists in q[0..q_count-1])!
+    a.uxth(7, 5)                   # r7 = col | (row << 8)
+    a.ldrb_i(2, 4, 3)              # q_count
+    a.movs_i(3, 0)                 # i = 0
+    a.label("dbe_find_loop")
+    a.cmp_r(3, 2)
+    a.bcc("hs", "dbe_pass")        # NOT in q -> trailing release from BEFORE Space↓ -> pass straight through!
+    a.lsls_i(0, 3, 2)
+    a.adds_i8(0, 0x0C)
+    a.ldr_r(0, 4, 0)
+    a.uxth(0, 0)
+    a.cmp_r(0, 7)
+    a.bcc("eq", "dbe_found_nested")
+    a.adds_i3(3, 3, 1)
+    a.b("dbe_find_loop")
+
+    a.label("dbe_found_nested")
+    # Nested tap completed inside Space! Check elapsed >= min_chord (max(8, tap_time >> 1))!
+    a.bl(0x0090B4)
+    a.ldrh_i(1, 4, 4)              # d_press_tick
+    a.subs_r(7, 0, 1)
+    a.uxth(7, 7)                   # r7 = elapsed
+    a.ldr_lit(1, 0x20001D14)
+    a.ldr_i(1, 1, 0x18)
+    a.ldr_lit(2, 0x0000023E)
+    a.adds_r(1, 1, 2)
+    a.ldrh_i(1, 1, 0)              # tap_time
+    a.lsrs_i(1, 1, 1)              # tap_time / 2
+    a.cmp_i(1, 8)
+    a.bcc("hs", "dbe_mc_ok")
+    a.movs_i(1, 8)                 # min_chord >= 80 ms (prevents nested speed-typing rollover misfire!)
+    a.label("dbe_mc_ok")
+    a.cmp_r(7, 1)
+    a.bcc("lo", "dbe_nested_rollover")
+    # CONFIRMED PERMISSIVE HOLD CHORD! Append K↑ (if room) & resolve as HOLD!
+    a.ldrb_i(2, 4, 3)
+    a.cmp_i(2, 4)
+    a.bcc("hs", "dbe_ph_noroom")
+    a.lsls_i(0, 5, 8)
+    a.lsrs_i(0, 0, 8)
+    a.lsls_i(1, 6, 24)
+    a.orrs(0, 1)
+    a.lsls_i(3, 2, 2)
+    a.adds_i8(3, 0x0C)
+    a.adds_r(3, 4, 3)
+    a.str_i(0, 3, 0)
+    a.adds_i3(2, 2, 1)
+    a.strb_i(2, 4, 3)
+    a.bl("patch_dual_resolve_hold")
+    a.movs_i(0, 1)                 # consumed (K↑ already replayed on FN)!
+    a.pop([4, 5, 6, 7], pc=True)
+    a.label("dbe_ph_noroom")
+    a.bl("patch_dual_resolve_hold")
+    a.b("dbe_pass")                # caller runs K↑ on the now-active FN layer!
+
+    a.label("dbe_nested_rollover")
+    # Fast nested rollover (< min_chord): buffer K↑ too and stay PENDING!
+    a.ldrb_i(2, 4, 3)
+    a.cmp_i(2, 4)
+    a.bcc("hs", "dbe_nr_full")
+    a.lsls_i(0, 5, 8)
+    a.lsrs_i(0, 0, 8)
+    a.lsls_i(1, 6, 24)
+    a.orrs(0, 1)
+    a.lsls_i(3, 2, 2)
+    a.adds_i8(3, 0x0C)
+    a.adds_r(3, 4, 3)
+    a.str_i(0, 3, 0)
+    a.adds_i3(2, 2, 1)
+    a.strb_i(2, 4, 3)
+    a.movs_i(0, 1)                 # consumed!
+    a.pop([4, 5, 6, 7], pc=True)
+    a.label("dbe_nr_full")
+    a.bl("patch_dual_resolve_tap")
+    a.b("dbe_pass")
+
+    a.label("dbe_pass")
+    a.movs_i(0, 0)                 # not consumed -> caller proceeds normally
+    a.pop([4, 5, 6, 7], pc=True)
+
+    # Hook 31c @ 0x0065A8 inside handle_key_event(r0=pos)
+    # Returns r2=1 (consumed -> return) OR r2=0 (proceed: sets r5=0x200026C8, r1=pos, r0=active_layer!)
+    a.label("patch_dual_intercept_65a4")
+    a.push([4], lr=True)
+    a.mov_r(4, 0)                  # save pos
+    a.movs_i(1, 0)                 # src = 0 (normal)
+    a.bl("patch_dual_buffer_event")
+    a.cmp_i(0, 0)
+    a.bcc("ne", "di65_consumed")
+    a.ldr_lit(5, 0x200026C8)
+    a.mov_r(1, 4)                  # r1 = pos
+    a.movs_i(0, 0x32)
+    a.ldrb_r(0, 5, 0)              # r0 = active_layer
+    a.movs_i(2, 0)                 # proceed!
+    a.pop([4], pc=True)
+    a.label("di65_consumed")
+    a.movs_i(2, 1)                 # buffered -> return early!
+    a.pop([4], pc=True)
+
+    # Hook 31d1 @ 0x0068DC inside 0x0068A0 (BT key-down)
+    # In : r0=sp (pos=[r0]), r4=0x200026C8, r6=row, r7=col
+    # If DUAL_ROLE is PENDING and pressed==1 -> clears key.state bit 6 (0x40), buffers src=1, returns r2=1!
+    # Else returns r2=0 with r0=active_layer, r1=pos ready for 0x0068E2: bl 0x007820!
+    a.label("patch_dual_intercept_bt_down")
+    a.push([5], lr=True)
+    a.ldr_i(5, 0, 0)               # r5 = pos = [sp+0]
+    a.lsrs_i(1, 5, 16)
+    a.uxtb(1, 1)
+    a.cmp_i(1, 1)
+    a.bcc("ne", "dibd_pass")
+    a.mov_r(0, 5)
+    a.movs_i(1, 1)                 # src = 1 (bt_down)
+    a.bl("patch_dual_buffer_event")
+    a.cmp_i(0, 0)
+    a.bcc("eq", "dibd_pass")
+    # Clear key.state bit 6 (0x40) so 0x0068A0 won't re-process it!
+    a.ldr_i(0, 4, 0x34)
+    a.lsls_i(1, 6, 3)
+    a.subs_r(1, 1, 6)
+    a.lsls_i(1, 1, 4)              # row * 112
+    a.adds_r(0, 0, 1)
+    a.lsls_i(1, 7, 3)              # col * 8
+    a.adds_r(0, 0, 1)
+    a.ldrb_i(1, 0, 0x0F)
+    a.movs_i(2, 0x40)
+    a.bics(1, 2)
+    a.strb_i(1, 0, 0x0F)
+    a.movs_i(2, 1)                 # consumed!
+    a.pop([5], pc=True)
+    a.label("dibd_pass")
+    a.mov_r(1, 5)                  # r1 = pos
+    a.movs_i(0, 0x32)
+    a.ldrb_r(0, 4, 0)              # r0 = active_layer
+    a.bl(0x007820)                 # r0 = kc (replaces stock 0x0068E2: bl 0x007820!)
+    a.movs_i(2, 0)                 # proceed!
+    a.pop([5], pc=True)
+
+    # Hook 31d2 @ 0x0069D2 inside 0x006942 (BT key-up)
+    # In : r1=sp (pos=[r1]), r6=0x200026C8
+    # Returns r2=1 (consumed) OR r2=0 + r0=kc ready for 0x0069DC!
+    a.label("patch_dual_intercept_bt_up")
+    a.push([5], lr=True)
+    a.ldr_i(5, 1, 0)               # r5 = pos
+    a.uxth(5, 5)                   # pressed = 0
+    a.mov_r(0, 5)
+    a.movs_i(1, 2)                 # src = 2 (bt_up)
+    a.bl("patch_dual_buffer_event")
+    a.cmp_i(0, 0)
+    a.bcc("ne", "dibu_consumed")
+    a.mov_r(1, 5)
+    a.movs_i(0, 0x32)
+    a.ldrb_r(0, 6, 0)              # r0 = active_layer
+    a.bl(0x007820)                 # r0 = kc (replaces stock 0x0069D8: bl 0x007820!)
+    a.movs_i(2, 0)                 # proceed!
+    a.pop([5], pc=True)
+    a.label("dibu_consumed")
+    a.movs_i(2, 1)                 # consumed!
+    a.pop([5], pc=True)
+
+    # Hook 32 @ 0x007152 inside scan_keymatrix: Break-Before-Make + capacitive settling!
+    # In : r5 = cur_col, r4 = 0x200019B2 ([r4]=num_cols=14)
+    # Out: r0 = uxtb(cur_col) ready for 0x007178: bl 0x007068 (scan_rows)
+    a.label("patch_scan_col_bbm")
+    a.push([6], lr=True)
+    a.uxtb(6, 5)
+    a.cmp_i(6, 0)
+    a.bcc("ne", "bbm_prev")
+    a.ldrb_i(0, 4, 0)
+    a.subs_i3(0, 0, 1)
+    a.b("bbm_low")
+    a.label("bbm_prev")
+    a.subs_i3(0, 6, 1)
+    a.label("bbm_low")
+    a.uxtb(0, 0)
+    a.bl(0x007012)                 # 1. BREAK FIRST: previous col LOW!
+    a.nop(); a.nop(); a.nop(); a.nop()  # ~80 ns discharge settling
+    a.mov_r(0, 6)
+    a.bl(0x007004)                 # 2. MAKE SECOND: current col HIGH!
+    a.nop(); a.nop(); a.nop(); a.nop()
+    a.nop(); a.nop(); a.nop(); a.nop()  # ~170 ns rise settling
+    a.mov_r(0, 6)
+    a.pop([6], pc=True)
 
     a.flush_pool()
 
@@ -1346,28 +2208,14 @@ def main():
     )
     verify_and_patch(buf, 0x0081A6, "0228 05d1 02a8 8078 0128 01d1 02f0c7ff", h10b, "dispatch_special_key: 0xA002 + TG 0xA0D0..0xA0DA")
 
-    # Hook 11: 0x007A6A Macro trigger layer bounds guard (macros valid for layers 0..6, safe no-op for 7..10)
-    # Original 0x007A6A..0x007A75 (12 B):
-    #   0x7a6a: 38b5 push {r3, r4, r5, lr}
-    #   0x7a6c: 1300 movs r3, r2
-    #   0x7a6e: 804c ldr r4, [pc, #0x200] ; =0x20002894
-    #   0x7a70: 2278 ldrb r2, [r4, #0]
-    #   0x7a72: 012a cmp r2, #1
-    #   0x7a74: 01d1 bne 0x7a7a
-    # Replaced with:
-    #   0x7a6a: 38b5 push {r3, r4, r5, lr}
-    #   0x7a6c: bl patch_macro_pre        ; sets r3=col, r4=0x20002894, r2=0(ok)/1(abort)
-    #   0x7a70: 002a cmp r2, #0
-    #   0x7a72: 02d0 beq 0x7a7a
-    #   0x7a74: 00bf nop                  ; falls through to 0x7a76: movs r0, #0; pop {r1,r4,r5,pc}
+    # Hook 11 (v4): 0x007A6A trigger_macro -> ALL 11 layers (0..10) using patch_macro_map_addr!
     h11 = (
-        struct.pack("<H", 0xB538)
-        + encode_bl(0x007A6C, labels["patch_macro_pre"])
-        + struct.pack("<H", 0x2A00)
-        + encode_bcc("eq", 0x007A72, 0x007A7A)
-        + struct.pack("<H", 0xBF00)
+        struct.pack("<HH", 0xB538, 0x466B)  # push {r3, r4, r5, lr}; mov r3, sp
+        + encode_bl(0x007A6E, labels["patch_trigger_macro_lookup"])
+        + struct.pack("<H", 0x2800)         # cmp r0, #0
+        + encode_bcc("ne", 0x007A74, 0x007A92)
     )
-    verify_and_patch(buf, 0x007A6A, "38b5 1300 804c 2278 012a 01d1", h11, "trigger_macro: guard layer < 7")
+    verify_and_patch(buf, 0x007A6A, "38b5 1300 804c 2278 012a 01d1", h11, "trigger_macro: ALL 11 layers (0..10) + macro_map_addr")
 
     # Hook 12: 0x00E2F8 led_render_effect -> patch_rgb_hook (7 creative RGB effects + auto-upgrade 6 solid primaries)
     # Original 0x00E2F8..0x00E31B (36 B):
@@ -1550,6 +2398,96 @@ def main():
     h30c = encode_bl(0x00A10E, labels["patch_liana_tx_lock_a106"]) + struct.pack("<H", 0xBF00)
     verify_and_patch(buf, 0x00A10E, "0e4e 2100 3000", h30c, "0x00A106 -> acquire shared 0x20002374 TX lock")
     verify_and_patch(buf, 0x00A13E, "fff7b8ff", encode_bl(0x00A13E, labels["patch_liana_tx_send_unlock_a106"]), "0x00A106 -> send & release shared TX lock")
+
+    # Hook 31a: 0x00A63C Thread KeyMatrix Driver -> Rollover-safe dual-role TAP+MO(FN) & 16-bit wraparound fix!
+    h31a = (
+        encode_bl(0x00A63C, labels["patch_km_fn_tap"])
+        + struct.pack("<H", 0x9001)         # str r0, [sp, #4] (keep now_tick for BT block @ 0x00A72E!)
+        + encode_b(0x00A642, 0x00A6FA)
+    )
+    verify_and_patch(buf, 0x00A63C, "0029 1bd0 d107 05d5", h31a, "KeyMatrix TAP/FN -> dual-role rollover-safe + u16 wrap fix")
+
+    # Hook 31b: 0x00670E handle_fn_key -> Rollover-safe dual-role TAP+MO(FN) state machine!
+    h31b = struct.pack("<H", 0xB580) + encode_bl(0x006710, labels["patch_handle_fn_key"]) + struct.pack("<H", 0xBD01)
+    verify_and_patch(buf, 0x00670E, "7cb5 0023 1900 6048", h31b, "handle_fn_key -> deferred dual-role TAP+MO(FN) engine")
+
+    # Hook 31c: 0x0065A8 handle_key_event -> intercept & buffer/chord keys while dual-role key is PENDING!
+    h31c = (
+        encode_bl(0x0065A8, labels["patch_dual_intercept_65a4"])
+        + struct.pack("<H", 0x2A00)         # cmp r2, #0
+        + encode_bcc("ne", 0x0065AE, 0x00667A)
+    )
+    verify_and_patch(buf, 0x0065A8, "bb4d 0146 3220 285c", h31c, "handle_key_event -> dual-role rollover buffer + permissive hold")
+
+    # Hook 31d1: 0x0068DC BT key-down (keys 1..4) -> protect " 1".." 4" fast rollover from BT host switch!
+    # Original 0x0068DC..0x0068E5 (10 B): 0099 3220 205c 00f09dff
+    # Wait: 0x0068DC..0x0068E1 is 6 B! We need 8 B (BL 4B + CMP 2B + BNE 2B):
+    # At 0x0068D8..0x0068E1 (10 B: 6846 8170 0099 3220 205c):
+    #   0x0068D8: mov r0, sp (6846); strb r1, [r0, #2] (8170)  <-- keep!
+    # Wait: 0x0068DC..0x0068E5 (10 B): replace 0x0068DC..0x0068E5? 0x0068E2 is `bl 0x007820` (4 B)!
+    # We can put `bl 0x007820` INSIDE `patch_dual_intercept_bt_down`!
+    #   0x0068DC: bl patch_dual_intercept_bt_down (4 B; returns r2=1 consumed, OR r2=0 + r0=kc!)
+    #   0x0068E0: cmp r2, #0 (002a, 2 B)
+    #   0x0068E2: bne 0x006930 (2 B! offset = 0x6930 - 0x68E6 = 0x4A <= 254!)
+    #   0x0068E4: nop (00bf, 2 B)
+    # Wait: let's make sure patch_dual_intercept_bt_down calls bl 0x007820 before returning r2=0!
+    # Check 0x0069D2..0x0069DB (10 B: 0099 3220 305c 00f022ff): SAME trick!
+    #   0x0069D2: bl patch_dual_intercept_bt_up (4 B; returns r2=1 consumed, OR r2=0 + r0=kc!)
+    #   0x0069D6: cmp r2, #0 (002a, 2 B)
+    #   0x0069D8: bne 0x00699c (2 B! offset = 0x699C - 0x69DC = -0x40 >= -256!)
+    #   0x0069DA: nop (00bf, 2 B)
+    h31d1 = (
+        encode_bl(0x0068DC, labels["patch_dual_intercept_bt_down"])
+        + struct.pack("<H", 0x2A00)
+        + encode_bcc("ne", 0x0068E2, 0x006930)
+        + struct.pack("<H", 0xBF00)
+    )
+    verify_and_patch(buf, 0x0068DC, "0099 3220 205c 00f09dff", h31d1, "BT key-down (1..4) -> dual-role rollover protection")
+
+    h31d2 = (
+        encode_bl(0x0069D2, labels["patch_dual_intercept_bt_up"])
+        + struct.pack("<H", 0x2A00)
+        + encode_bcc("ne", 0x0069D8, 0x00699C)
+        + struct.pack("<H", 0xBF00)
+    )
+    verify_and_patch(buf, 0x0069D2, "0099 3220 305c 00f022ff", h31d2, "BT key-up (1..4) -> dual-role rollover protection")
+
+    # Hook 32: 0x007152 KeyMatrix scan -> proper Break-Before-Make + capacitive settling!
+    h32 = encode_bl(0x007152, labels["patch_scan_col_bbm"]) + encode_b(0x007156, 0x007178) + struct.pack("<H", 0xBF00)
+    verify_and_patch(buf, 0x007152, "2800 c0b2 fff755ff", h32, "KeyMatrix scan -> break-before-make + settling delay")
+
+    # Hook 33: 0x007DC8 Tap Driver pulse width 50 ms -> 12 ms (eliminates dropped rapid double-taps!)
+    verify_and_patch(buf, 0x007DC8, "3221", struct.pack("<H", 0x210C), "Tap Driver pulse width: 50 ms -> 12 ms")
+
+    # Hook 34: 0x0079A8 load_macros_into_keymap -> ALL 11 layers (0..10) + fix 0x0079E8 early-abort bug!
+    verify_and_patch(buf, 0x0079A8, "0528", struct.pack("<H", 0x2800 | NUM_LAYERS), "load_macros: loop layers 0..10")
+    h34b = encode_bl(0x0079AC, labels["patch_macro_map_addr"]) + struct.pack("<H", 0x0005)  # movs r5, r0
+    verify_and_patch(buf, 0x0079AC, "0002 af49 4518", h34b, "load_macros: map_addr for layers 0..10")
+    verify_and_patch(buf, 0x0079E8, "20d1", encode_bcc("ne", 0x0079E8, 0x0079A2), "load_macros: continue on empty layer instead of abort!")
+
+    # Hook 35a & 35b: Liana 0x30 sub 0x0B readMacroMap / writeMacroMap -> ALL 11 layers (0..10) + bounds guard!
+    h35a = encode_bl(0x008B94, labels["patch_read_macro_map_do"]) + struct.pack("<HHHH", 0xBF00, 0xBF00, 0xBF00, 0xBF00)
+    verify_and_patch(buf, 0x008B94, "4622 0902 7e4b c918 00f004f9", h35a, "Liana readMacroMap: layers 0..10 + safe bounds")
+    h35b = (
+        struct.pack("<HHHHH", 0x9A00, 0xB292, 0x0008, 0x0039, 0x0023)  # ldr r2,[sp]; uxth r2,r2; movs r0,r1; movs r1,r7; movs r3,r4
+        + encode_bl(0x008BC8, labels["patch_write_macro_map_do"])
+        + encode_b(0x008BCC, 0x008BDA)
+    )
+    verify_and_patch(buf, 0x008BBE, "0802 3988 4018 7349 4018 0190 fff797fe", h35b, "Liana writeMacroMap: layers 0..10 + safe bounds")
+
+    # Hook 36b: 0x007AF2..0x007B13 Thread Macro Driver -> fix catastrophic Priority-6 infinite hang on 0xFF / vlen end!
+    h36b1 = (
+        encode_bcc("eq", 0x007AF4, 0x007B0A)    # op == 0 -> stop & exit cleanly via 0x007B48!
+        + struct.pack("<H", 0x2820)             # cmp r0, #0x20
+        + encode_bcc("ge", 0x007AF8, 0x007B0A)  # op >= 0x20 (e.g. 0xFF erased Flash) -> stop & exit cleanly!
+        + struct.pack("<HHHH", 0xBF00, 0xBF00, 0xBF00, 0xBF00)
+    )
+    verify_and_patch(buf, 0x007AF4, "01d0 2028 03db 0020 3070 01f03ff9", h36b1, "Thread Macro Driver: fix Priority-6 infinite hang on invalid opcode")
+    verify_and_patch(buf, 0x007B12, "15e0", encode_b(0x007B12, 0x007B48), "Thread Macro Driver: exit cleanly on vlen reached (no flash overrun)")
+
+    # Hook 37a & 37b: Instant keymap restore on clearMacro & automatic macro re-overlay on keymap save!
+    verify_and_patch(buf, 0x007C5E, "00f032fe", encode_bl(0x007C5E, labels["patch_clear_macro_finish"]), "clearMacro -> immediately reload keymap (no reboot needed)")
+    verify_and_patch(buf, 0x007F74, "fff7f2fb", encode_bl(0x007F74, labels["patch_keymap_save_finish"]), "keymap save -> automatically re-overlay active onboard macros")
 
     with open(OUT_BIN, "wb") as f:
         f.write(buf)

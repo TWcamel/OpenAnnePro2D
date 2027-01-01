@@ -30,6 +30,7 @@ import threading
 import time
 import urllib.parse
 import webbrowser
+import zlib
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PATCHED_FW_DEFAULT = os.path.join(SCRIPT_DIR, "annepro2_discovery_KEY_APP_3.08_11layers.bin")
@@ -179,6 +180,87 @@ KEY_MATRIX_POS = [
     # Row 4 (8)
     (4,0),(4,2),(4,3),(4,6),(4,9),(4,10),(4,11),(4,12),
 ]
+MATRIX_POS_TO_KEY = {r * 14 + c: idx for idx, (r, c) in enumerate(KEY_MATRIX_POS)}
+
+# Official Hexcore Onboard Macro Bytecode Opcodes (Verified vs KEY_APP 3.08 @ 0x007AD4..0x007B56)
+MACRO_OP_KEY_UP   = 1
+MACRO_OP_KEY_DOWN = 2
+MACRO_OP_DELAY    = 3
+MAX_MACROS        = 64
+MAX_MACRO_BYTES   = 4000
+
+
+def xor_checksum(data):
+    x = 0
+    for b in data:
+        x ^= (b & 0xFF)
+    return x & 0xFF
+
+
+def encode_macro_steps(steps):
+    """Encode list of macro steps into 3-byte Hexcore firmware bytecode tuples."""
+    out = bytearray()
+    for st in steps:
+        op = st.get("op")
+        if op == "down":
+            code = int(st.get("code", 0)) & 0xFFFF
+            if code:
+                out += struct.pack("<BH", MACRO_OP_KEY_DOWN, code)
+        elif op == "up":
+            code = int(st.get("code", 0)) & 0xFFFF
+            if code:
+                out += struct.pack("<BH", MACRO_OP_KEY_UP, code)
+        elif op == "delay":
+            ms = max(1, min(65535, int(st.get("ms", 10))))
+            out += struct.pack("<BH", MACRO_OP_DELAY, ms)
+    return bytes(out)
+
+
+def decode_macro_steps(bytecode):
+    """Decode raw 3-byte Hexcore macro bytecode (without 0,0,0 terminator) into step dicts."""
+    steps = []
+    for off in range(0, len(bytecode) - 2, 3):
+        op, val = struct.unpack_from("<BH", bytecode, off)
+        if op == 0:
+            break
+        if op == MACRO_OP_KEY_DOWN:
+            steps.append({"op": "down", "code": val})
+        elif op == MACRO_OP_KEY_UP:
+            steps.append({"op": "up", "code": val})
+        elif op == MACRO_OP_DELAY:
+            steps.append({"op": "delay", "ms": val})
+    return steps
+
+
+def encode_macro_app(macro_id, name, steps):
+    """Encode a complete Hexcore Macro App SPI Flash record (exact match to 0x008C16 & Hexcore Link)."""
+    bc = encode_macro_steps(steps)
+    if len(bc) > MAX_MACRO_BYTES:
+        raise ValueError(f"Macro '{name}' exceeds {MAX_MACRO_BYTES} bytes ({len(bc)} B)")
+    name_u16 = str(name or f"Macro {macro_id + 1}").encode("utf-16-be")[:128]
+    vlen = len(bc) + 3  # includes trailing 0x00, 0x00, 0x00 terminator
+    nlen = len(name_u16)
+    crc = zlib.crc32(bc) & 0xFFFFFFFF
+    return struct.pack("<HHHI", macro_id & 0xFFFF, vlen, nlen, crc) + bc + b"\x00\x00\x00" + name_u16
+
+
+def decode_macro_app(raw):
+    """Decode a raw Hexcore Macro App record returned by Liana 0xB0/0x0D."""
+    if len(raw) < 13:
+        raise ValueError(f"Macro App record too short ({len(raw)} B)")
+    mid, vlen, nlen, crc = struct.unpack_from("<HHHI", raw, 0)
+    bc_end = min(len(raw), 10 + max(0, vlen - 3))
+    bc = raw[10:bc_end]
+    name_start = 10 + vlen
+    name_bytes = raw[name_start:name_start + nlen] if name_start + nlen <= len(raw) else raw[-nlen:] if nlen else b""
+    name = name_bytes.decode("utf-16-be", errors="replace").rstrip("\x00") or f"Macro {mid + 1}"
+    return {
+        "id": mid,
+        "name": name,
+        "crc": f"{crc:08x}",
+        "steps": decode_macro_steps(bc),
+        "raw_len": len(raw),
+    }
 
 # Exact factory 3.08 Layers 0..3 + transparent Layers 4..10
 FACTORY_LAYERS = {
@@ -534,6 +616,96 @@ class AnnePro2DDevice:
     def light_brightness(self, up=True):
         self.transact(0x20, 0x06, bytes([0xF3 if up else 0xF4]), wait_reply=False)
 
+    # --- Tap / Hold Timing Settings (cmd=0x10/0x90, subcmd=0x13, 10ms SysTick ticks) ---
+
+    def read_tap_timeout_ms(self):
+        data, _ = self.transact(0x90, 0x13, b"", timeout=1.5)
+        if not data:
+            return 200
+        return int(data[0]) * 10
+
+    def write_tap_timeout_ms(self, ms):
+        ticks = max(5, min(200, int(round(int(ms) / 10.0))))
+        resp, _ = self.transact(0x10, 0x13, bytes([ticks]), timeout=2.0, version=0x12)
+        if resp != b"\x00":
+            raise IOError(f"write_tap_timeout_ms failed: {resp.hex()}")
+        return ticks * 10
+
+    # --- Onboard Macro Commands (cmd=0x30/0xB0, verified vs 0x008B00..0x008D64 & Hexcore Link) ---
+
+    def read_macros(self, num_layers=NUM_LAYERS):
+        """Read all onboard macros and their trigger bindings across all layers."""
+        cfg, _ = self.transact(0xB0, 0x0C, b"", timeout=2.0)
+        if len(cfg) < 2:
+            return {"macros": [], "bindings": []}
+        count = struct.unpack_from("<H", cfg, 0)[0]
+        if count == 0 or count == 0xFFFF or count > MAX_MACROS:
+            return {"macros": [], "bindings": []}
+        bindings = []
+        for lid in range(min(num_layers, NUM_LAYERS)):
+            mdata, _ = self.transact(0xB0, 0x0B, bytes([lid]), timeout=2.0)
+            # Safety guard for unpatched stock/v3 firmware where layer 7 maps to 0x20800 offset table (offset[0]==0)
+            if lid >= 7 and len(mdata) >= 8 and mdata[0:4] == b"\x00\x00\x00\x00" and mdata[6:8] == b"\x00\x00":
+                break
+            for mat_idx, mid in enumerate(mdata[:70]):
+                if mid != 0xFF and mid < count and mat_idx in MATRIX_POS_TO_KEY:
+                    bindings.append({
+                        "layer": lid,
+                        "key_index": MATRIX_POS_TO_KEY[mat_idx],
+                        "macro_id": int(mid),
+                    })
+        macros = []
+        for mid in range(count):
+            raw, _ = self.transact(0xB0, 0x0D, struct.pack("<H", mid), timeout=3.0)
+            macros.append(decode_macro_app(raw))
+        return {"macros": macros, "bindings": bindings}
+
+    def clear_macros(self):
+        """Erase all onboard macros (cmd=0x30, subcmd=0x0A) and reload keymap immediately."""
+        resp, _ = self.transact(0x30, 0x0A, b"\x00\x00\x00\x00", timeout=4.0, version=0x12)
+        if resp != b"\x00":
+            raise IOError(f"clearMacro failed: {resp.hex()}")
+        return True
+
+    def write_macros(self, macros, bindings, num_layers=NUM_LAYERS):
+        """Write onboard macros and 11-layer trigger bindings to SPI Flash 0x20000 & 0x21000+."""
+        if not macros:
+            return self.clear_macros()
+        if len(macros) > MAX_MACROS:
+            raise ValueError(f"Too many macros ({len(macros)} > {MAX_MACROS})")
+        # Build per-layer 70-byte matrix trigger maps
+        maps = [bytearray([0xFF] * 70) for _ in range(min(num_layers, NUM_LAYERS))]
+        for b in bindings:
+            lid = int(b["layer"])
+            kidx = int(b["key_index"])
+            mid = int(b["macro_id"])
+            if 0 <= lid < len(maps) and 0 <= kidx < NUM_KEYS and 0 <= mid < len(macros):
+                r, c = KEY_MATRIX_POS[kidx]
+                maps[lid][r * 14 + c] = mid & 0xFF
+        # 1. Erase Sector 0x20000 and write macro_count + offset[0] = 0
+        resp, _ = self.transact(0x30, 0x0C, struct.pack("<H", len(macros)), timeout=4.0, version=0x12)
+        if resp != b"\x00":
+            raise IOError(f"writeMacroConfig failed: {resp.hex()}")
+        # 2. Write 70-byte map + 1-byte XOR checksum for every layer
+        for lid, lmap in enumerate(maps):
+            payload = bytes(lmap) + bytes([xor_checksum(lmap)])
+            resp, _ = self.transact(
+                0x30, 0x0B, payload=payload, prefix=bytes([lid]),
+                timeout=3.0, version=0x12, reply_each_frame=True
+            )
+            if resp != b"\x00":
+                raise IOError(f"writeMacroMap failed for layer {lid}: {resp.hex()}")
+        # 3. Write each Macro App record (multi-frame Liana with 2-byte uint16_le id prefix)
+        for mid, m in enumerate(macros):
+            blob = encode_macro_app(mid, m.get("name", f"Macro {mid + 1}"), m.get("steps", []))
+            resp, _ = self.transact(
+                0x30, 0x0D, payload=blob, prefix=struct.pack("<H", mid),
+                timeout=4.0, version=0x12, reply_each_frame=True
+            )
+            if resp != b"\x00":
+                raise IOError(f"writeMacroApp failed for macro #{mid}: {resp.hex()}")
+        return True
+
     def enter_iap_mode(self):
         self.transact(0x02, 0x01, bytes([0x01]), wait_reply=False)
 
@@ -775,9 +947,24 @@ button.danger{background:#6e1b20;border-color:#da3633;color:#fff}
 .key.trans{opacity:.72;border-style:dashed}
 .key.layer-key{border-color:var(--purple);background:#251c38}
 .key.special-key{border-color:var(--green);background:#14281d}
+.key.macro-key{border-color:var(--amber);background:#332409;box-shadow:inset 0 0 0 1px rgba(210,153,34,.45)}
+.key.macro-bound{border-color:#f0c674;background:#3a280a;box-shadow:0 0 10px rgba(210,153,34,.35)}
 .key .lbl{font-size:13px;font-weight:700;line-height:1.1;text-align:center}
 .key .sub{font-size:10px;color:var(--muted);margin-top:3px;font-family:monospace}
 .key.sel .sub{color:#dbeafe}
+.macro-grid{display:grid;grid-template-columns:280px 1fr;gap:14px}
+@media(max-width:960px){.macro-grid{grid-template-columns:1fr}}
+.macro-item{background:var(--card);border:1px solid var(--border);border-radius:9px;padding:9px 11px;cursor:pointer;margin-bottom:7px;transition:.1s}
+.macro-item:hover{border-color:var(--accent)}
+.macro-item.active{border-color:var(--amber);background:#292112;box-shadow:0 0 0 2px rgba(210,153,34,.25)}
+.step-list{max-height:320px;overflow-y:auto;display:flex;flex-direction:column;gap:5px;padding-right:4px}
+.step-row{display:flex;align-items:center;gap:6px;background:var(--card);border:1px solid var(--border);border-radius:7px;padding:5px 8px;font-size:12px}
+.step-row.op-down{border-left:3px solid var(--green)}
+.step-row.op-up{border-left:3px solid var(--accent)}
+.step-row.op-delay{border-left:3px solid var(--amber)}
+.step-row select,.step-row input{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:3px 6px;font-size:12px;font-family:monospace}
+.rec-btn.recording{background:#b91c1c;border-color:#f85149;color:#fff;animation:recpulse 1s infinite}
+@keyframes recpulse{0%,100%{box-shadow:0 0 0 0 rgba(248,81,73,.65)}50%{box-shadow:0 0 0 6px rgba(248,81,73,0)}}
 .grid{display:grid;grid-template-columns:1fr 360px;gap:14px}
 @media(max-width:960px){.grid{grid-template-columns:1fr}}
 .panel{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:14px}
@@ -826,6 +1013,7 @@ input[type=text]{background:var(--bg);color:var(--text);border:1px solid var(--b
   <div class="mode-switch">
     <button id="btnViewRgb" class="mode-btn active" onclick="switchView('rgb')">✨ Creative RGB Effects Studio (7 New Effects)</button>
     <button id="btnViewKeymap" class="mode-btn" onclick="switchView('keymap')">⌨️ 11-Layer Keymap Editor (TOP + FN1..FN9 + TAP)</button>
+    <button id="btnViewMacro" class="mode-btn" onclick="switchView('macro')">⚡ Macro Editor (板載巨集 • 11 層支援)</button>
   </div>
 
   <!-- ===================== VIEW 1: CREATIVE RGB EFFECTS STUDIO ===================== -->
@@ -874,9 +1062,14 @@ input[type=text]{background:var(--bg);color:var(--text);border:1px solid var(--b
   <div id="viewKeymap" style="display:none">
     <div id="layerTabs" class="tabs"></div>
     <div class="kbd-box">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;font-size:13px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;font-size:13px;flex-wrap:wrap;gap:8px">
         <strong id="layerTitle">Layer 0 — TOP</strong>
-        <div style="display:flex;gap:8px;align-items:center">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <span style="display:inline-flex;align-items:center;gap:6px;font-size:12px;background:var(--card);border:1px solid var(--border);border-radius:8px;padding:4px 8px" title="Space/Esc 等 TAP+FN 雙功鍵長按判定時間（v4 內建滾鍵防誤觸演算法，快速連打空白鍵不會誤觸 FN2）">
+            ⏱️ TAP/Hold 門檻: <input id="tapMsSlider" type="range" min="100" max="400" step="10" value="200" oninput="document.getElementById('tapMsLbl').textContent=this.value+'ms'" style="width:90px"/>
+            <b id="tapMsLbl">200ms</b>
+            <button style="padding:3px 7px;font-size:11px" onclick="saveTapTimeout()">套用</button>
+          </span>
           <span id="selHint" style="color:var(--muted)">Click any key to edit</span>
           <button onclick="clearCurrentLayer()">Clear Layer (▽)</button>
           <button onclick="loadFactoryDefaults()">Load Factory Defaults</button>
@@ -902,6 +1095,87 @@ input[type=text]{background:var(--bg);color:var(--text);border:1px solid var(--b
       </div>
     </div>
   </div>
+
+  <!-- ===================== VIEW 3: ONBOARD MACRO EDITOR ===================== -->
+  <div id="viewMacro" style="display:none">
+    <div class="kbd-box">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+        <div>
+          <strong style="font-size:15px">⚡ 板載巨集觸發鍵配置（支援全部 11 層 TOP + FN1..FN9 + TAP）</strong>
+          <div style="font-size:12px;color:var(--muted);margin-top:2px">先在下方選取一個巨集，再點擊鍵盤上任意按鍵即可<b>綁定／解除綁定</b>到該層！</div>
+        </div>
+        <div class="toolbar">
+          <button class="primary" onclick="readMacrosHw()">⬇️ 讀取鍵盤巨集</button>
+          <button class="success" onclick="writeMacrosHw()">⬆️ 寫入鍵盤 Flash</button>
+          <button class="danger" onclick="clearMacrosHw()">🗑️ 清除全部巨集</button>
+          <button onclick="exportMacrosJson()">💾 匯出 JSON</button>
+          <button onclick="document.getElementById('importMacroFile').click()">📂 匯入 JSON</button>
+          <input id="importMacroFile" type="file" accept=".json" style="display:none" onchange="importMacrosJson(event)"/>
+        </div>
+      </div>
+      <div id="macroLayerTabs" class="tabs"></div>
+      <div id="macroKeyboard"></div>
+    </div>
+
+    <div class="macro-grid">
+      <div class="panel">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+          <h2 style="margin:0">巨集清單 (<span id="macroCountLbl">0</span>)</h2>
+          <button class="primary" style="padding:4px 9px;font-size:12px" onclick="addNewMacro()">+ 新增巨集</button>
+        </div>
+        <div id="macroListBox" style="max-height:420px;overflow-y:auto"></div>
+        <div style="margin-top:10px;border-top:1px solid var(--border);padding-top:10px">
+          <h2 style="margin:0 0 6px">Activity Log</h2>
+          <div id="logBoxMacro" class="log" style="height:120px">Ready. 點擊「⬇️ 讀取鍵盤巨集」載入目前已儲存的板載巨集！</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h2 style="margin:0">巨集編輯器</h2>
+            <input id="macroNameInput" type="text" placeholder="巨集名稱" style="width:190px" oninput="onMacroNameEdit(this.value)"/>
+            <span id="macroStats" style="font-size:12px;color:var(--muted)">0 步驟 • 0 ms • 0 B</span>
+          </div>
+          <div class="toolbar">
+            <button id="btnRecMacro" class="rec-btn" onclick="toggleMacroRec()">🔴 開始錄製按鍵</button>
+            <label style="font-size:12px;color:var(--muted);display:inline-flex;align-items:center;gap:4px">
+              <input id="recFixedDelay" type="checkbox" checked/> 固定延遲 <input id="recDelayMs" type="number" value="10" min="1" max="5000" style="width:54px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:2px 5px"/> ms
+            </label>
+            <button onclick="duplicateSelectedMacro()">📋 複製</button>
+            <button class="danger" onclick="deleteSelectedMacro()">🗑️ 刪除</button>
+          </div>
+        </div>
+
+        <!-- Quick Builders: Shortcut Combo & Text-to-Macro -->
+        <div style="background:var(--card);border:1px solid var(--border);border-radius:9px;padding:9px 10px;margin-bottom:10px;display:flex;flex-direction:column;gap:8px">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px">
+            <b>⚡ 快速建立組合鍵：</b>
+            <label><input type="checkbox" id="scCtrl" checked/> Ctrl</label>
+            <label><input type="checkbox" id="scShift"/> Shift</label>
+            <label><input type="checkbox" id="scAlt"/> Alt</label>
+            <label><input type="checkbox" id="scGui"/> Win/Cmd</label>
+            <select id="scKeySel" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:3px 6px"></select>
+            <button class="primary" style="padding:4px 9px;font-size:12px" onclick="buildShortcutMacro()">套用組合鍵</button>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px">
+            <b>📝 文字轉巨集：</b>
+            <input id="txtMacroInput" type="text" placeholder="輸入要自動打出的文字，例如 git status" style="flex:1;min-width:180px"/>
+            <button style="padding:4px 9px;font-size:12px" onclick="buildTextMacro()">產生打字步驟</button>
+          </div>
+        </div>
+
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+          <button onclick="addMacroStep('down')">➕ 按下鍵 (Key Down)</button>
+          <button onclick="addMacroStep('up')">➕ 放開鍵 (Key Up)</button>
+          <button onclick="addMacroStep('delay')">⏱️ 插入延遲 (Delay)</button>
+          <button onclick="clearMacroSteps()">🧹 清空步驟</button>
+        </div>
+
+        <div id="macroStepList" class="step-list"></div>
+      </div>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -914,24 +1188,35 @@ let curCat = 0;
 let kcMap = {};
 let curFxIdx = 0;
 let simActiveLayer = 0;
+let macros = [];
+let macroBindings = [];
+let curMacroLayer = 1;
+let selMacroIdx = -1;
+let isRecordingMacro = false;
+let recLastTs = 0;
 function curFx(){ return META ? META.rgb_effects[curFxIdx] : {id:20, palette:[0,255,85]}; }
 
 function log(msg){
   const ts = new Date().toLocaleTimeString();
-  for (const id of ['logBoxRgb', 'logBoxKm']){
+  for (const id of ['logBoxRgb', 'logBoxKm', 'logBoxMacro']){
     const el = document.getElementById(id);
     if (el){ el.textContent += `\n[${ts}] ${msg}`; el.scrollTop = el.scrollHeight; }
   }
 }
 
 function switchView(v){
+  if (isRecordingMacro) toggleMacroRec();
   document.getElementById('viewRgb').style.display = (v==='rgb') ? 'block' : 'none';
   document.getElementById('viewKeymap').style.display = (v==='keymap') ? 'block' : 'none';
+  document.getElementById('viewMacro').style.display = (v==='macro') ? 'block' : 'none';
   document.getElementById('btnViewRgb').classList.toggle('active', v==='rgb');
   document.getElementById('btnViewKeymap').classList.toggle('active', v==='keymap');
+  document.getElementById('btnViewMacro').classList.toggle('active', v==='macro');
+  if (v === 'macro'){ renderMacroLayerTabs(); renderMacroKeyboard(); renderMacroList(); renderMacroSteps(); }
 }
 
 function fmtKc(code){
+  if ((code & 0xFF00) === 0xE000) return '⚡M' + (code & 0xFF);
   if (kcMap[code]) return kcMap[code].short;
   return '0x' + code.toString(16).toUpperCase().padStart(4,'0');
 }
@@ -1181,8 +1466,33 @@ async function init(){
   }
   buildRgbKeyboard(); renderFxCards();
   renderTabs(); renderKeyboard(); renderCatalog();
+  populateMacroKeySelect();
   setInterval(stepSim, 42); // ~24fps smooth interactive browser preview matching MCU physics step!
   await refreshStatus();
+  await loadTapTimeout();
+}
+
+async function loadTapTimeout(){
+  try{
+    const res = await fetch('/api/settings');
+    if (res.ok){
+      const d = await res.json();
+      if (d.tap_timeout_ms){
+        const sl = document.getElementById('tapMsSlider');
+        sl.value = Math.max(100, Math.min(400, d.tap_timeout_ms));
+        document.getElementById('tapMsLbl').textContent = d.tap_timeout_ms + 'ms';
+      }
+    }
+  }catch(_){}
+}
+
+async function saveTapTimeout(){
+  const ms = Number(document.getElementById('tapMsSlider').value);
+  const res = await fetch('/api/settings', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tap_timeout_ms:ms})});
+  const d = await res.json();
+  if (!res.ok){ log('ERROR: '+d.error); alert(d.error); return; }
+  document.getElementById('tapMsLbl').textContent = d.tap_timeout_ms + 'ms';
+  log(`已更新 TAP/Hold 門檻為 ${d.tap_timeout_ms} ms（Permissive Hold 最小組合鍵時間 = ${Math.max(80, Math.floor(d.tap_timeout_ms/2))} ms）`);
 }
 
 async function refreshStatus(){
@@ -1235,6 +1545,7 @@ function renderKeyboard(){
       const div = document.createElement('div');
       let cls = 'key' + (kIdx===selKey?' sel':'');
       if (kc === 0xF000 || kc === 0x0000) cls += ' trans';
+      else if ((kc & 0xFF00) === 0xE000) cls += ' macro-key';
       else if ((kc & 0xFF00) === 0xA000 && ((kc & 0xFF) >= 0xC0 && (kc & 0xFF) <= 0xDA)) cls += ' layer-key';
       else if ((kc & 0xFF00) === 0xA000 || (kc & 0xFF00) === 0xD000) cls += ' special-key';
       div.className = cls; div.style.flex = String(META.key_widths[kIdx]);
@@ -1321,6 +1632,393 @@ async function flashFw(target){
   setTimeout(refreshStatus, 2500);
 }
 
+// ============================================================================
+// Onboard Macro Editor (100% Compatible with Official Hexcore Link + 11 Layers)
+// ============================================================================
+const DOM_CODE_TO_HID = {
+  KeyA:0xF004,KeyB:0xF005,KeyC:0xF006,KeyD:0xF007,KeyE:0xF008,KeyF:0xF009,KeyG:0xF00A,KeyH:0xF00B,
+  KeyI:0xF00C,KeyJ:0xF00D,KeyK:0xF00E,KeyL:0xF00F,KeyM:0xF010,KeyN:0xF011,KeyO:0xF012,KeyP:0xF013,
+  KeyQ:0xF014,KeyR:0xF015,KeyS:0xF016,KeyT:0xF017,KeyU:0xF018,KeyV:0xF019,KeyW:0xF01A,KeyX:0xF01B,
+  KeyY:0xF01C,KeyZ:0xF01D,
+  Digit1:0xF01E,Digit2:0xF01F,Digit3:0xF020,Digit4:0xF021,Digit5:0xF022,Digit6:0xF023,Digit7:0xF024,
+  Digit8:0xF025,Digit9:0xF026,Digit0:0xF027,
+  Enter:0xF028,Escape:0xF029,Backspace:0xF02A,Tab:0xF02B,Space:0xF02C,
+  Minus:0xF02D,Equal:0xF02E,BracketLeft:0xF02F,BracketRight:0xF030,Backslash:0xF031,
+  Semicolon:0xF033,Quote:0xF034,Backquote:0xF035,Comma:0xF036,Period:0xF037,Slash:0xF038,CapsLock:0xF039,
+  F1:0xF03A,F2:0xF03B,F3:0xF03C,F4:0xF03D,F5:0xF03E,F6:0xF03F,F7:0xF040,F8:0xF041,F9:0xF042,F10:0xF043,F11:0xF044,F12:0xF045,
+  PrintScreen:0xF046,ScrollLock:0xF047,Pause:0xF048,Insert:0xF049,Home:0xF04A,PageUp:0xF04B,
+  Delete:0xF04C,End:0xF04D,PageDown:0xF04E,ArrowRight:0xF04F,ArrowLeft:0xF050,ArrowDown:0xF051,ArrowUp:0xF052,
+  ControlLeft:0xF0E0,ShiftLeft:0xF0E1,AltLeft:0xF0E2,MetaLeft:0xF0E3,
+  ControlRight:0xF0E4,ShiftRight:0xF0E5,AltRight:0xF0E6,MetaRight:0xF0E7,
+};
+const ASCII_TO_HID = {};
+'abcdefghijklmnopqrstuvwxyz'.split('').forEach((ch,i)=>{ ASCII_TO_HID[ch]=[0xF004+i,false]; ASCII_TO_HID[ch.toUpperCase()]=[0xF004+i,true]; });
+'1234567890'.split('').forEach((ch,i)=>{ ASCII_TO_HID[ch]=[0xF01E+i,false]; });
+'!@#$%^&*()'.split('').forEach((ch,i)=>{ ASCII_TO_HID[ch]=[0xF01E+i,true]; });
+Object.assign(ASCII_TO_HID,{
+  ' ':[0xF02C,false],'\n':[0xF028,false],'\t':[0xF02B,false],
+  '-':[0xF02D,false],'_':[0xF02D,true],'=':[0xF02E,false],'+':[0xF02E,true],
+  '[':[0xF02F,false],'{':[0xF02F,true],']':[0xF030,false],'}':[0xF030,true],
+  '\\':[0xF031,false],'|':[0xF031,true],';':[0xF033,false],':':[0xF033,true],
+  "'":[0xF034,false],'"':[0xF034,true],'`':[0xF035,false],'~':[0xF035,true],
+  ',':[0xF036,false],'<':[0xF036,true],'.':[0xF037,false],'>':[0xF037,true],
+  '/':[0xF038,false],'?':[0xF038,true],
+});
+
+let MACRO_KEY_OPTIONS = [];
+function populateMacroKeySelect(){
+  MACRO_KEY_OPTIONS = [];
+  for (const [catName, items] of META.catalog){
+    if (catName.startsWith('Layers')) continue;
+    for (const [code, short, desc] of items){
+      if ((code & 0xFF00) === 0xF000 && code !== 0xF000){
+        MACRO_KEY_OPTIONS.push([code, short, desc]);
+      }
+    }
+  }
+  const sel = document.getElementById('scKeySel');
+  sel.innerHTML = '';
+  for (const [code, short, desc] of MACRO_KEY_OPTIONS){
+    const o = document.createElement('option');
+    o.value = code; o.textContent = `${short} (${desc})`;
+    if (code === 0xF04B) o.selected = true;
+    sel.appendChild(o);
+  }
+}
+
+function macroDurationMs(m){
+  return (m.steps || []).reduce((acc, s)=> acc + (s.op === 'delay' ? (Number(s.ms)||0) : 0), 0);
+}
+
+function renderMacroLayerTabs(){
+  const box = document.getElementById('macroLayerTabs'); box.innerHTML = '';
+  for (const m of META.layers){
+    const cnt = macroBindings.filter(b => b.layer === m.id).length;
+    const d = document.createElement('div');
+    d.className = 'tab' + (m.id===curMacroLayer?' active':'') + (m.kind==='tap'?' tap':'');
+    d.textContent = `${m.short} (${m.id})` + (cnt ? ` ⚡${cnt}` : '');
+    d.onclick = ()=>{ curMacroLayer = m.id; renderMacroLayerTabs(); renderMacroKeyboard(); };
+    box.appendChild(d);
+  }
+}
+
+function renderMacroKeyboard(){
+  const kbd = document.getElementById('macroKeyboard'); kbd.innerHTML = '';
+  let idx = 0;
+  for (const rlen of META.row_lengths){
+    const row = document.createElement('div'); row.className = 'kbd-row';
+    for (let c=0;c<rlen;c++){
+      const kIdx = idx++;
+      const bind = macroBindings.find(b => b.layer === curMacroLayer && b.key_index === kIdx);
+      const baseKc = layers[curMacroLayer] ? layers[curMacroLayer][kIdx] : META.factory['0'][kIdx];
+      const div = document.createElement('div');
+      let cls = 'key';
+      if (bind) cls += (bind.macro_id === selMacroIdx ? ' sel macro-bound' : ' macro-bound');
+      div.className = cls; div.style.flex = String(META.key_widths[kIdx]);
+      const topLbl = bind ? ('⚡' + (macros[bind.macro_id]?.name || ('M'+bind.macro_id)).slice(0, 7)) : fmtKc(baseKc);
+      const subLbl = bind ? `M${bind.macro_id} • ${fmtKc(META.factory['0'][kIdx])}` : ('#' + kIdx);
+      div.title = bind ? `已綁定巨集 #${bind.macro_id}: ${macros[bind.macro_id]?.name || ''}（點擊解除或切換綁定）` : `點擊將目前選取的巨集綁定到 L${curMacroLayer} Key #${kIdx}`;
+      div.innerHTML = `<span class="lbl">${topLbl}</span><span class="sub">${subLbl}</span>`;
+      div.onclick = ()=>toggleMacroBinding(curMacroLayer, kIdx);
+      row.appendChild(div);
+    }
+    kbd.appendChild(row);
+  }
+}
+
+function toggleMacroBinding(layer, keyIdx){
+  const existingIdx = macroBindings.findIndex(b => b.layer === layer && b.key_index === keyIdx);
+  if (existingIdx >= 0){
+    const existing = macroBindings[existingIdx];
+    if (selMacroIdx < 0 || existing.macro_id === selMacroIdx){
+      macroBindings.splice(existingIdx, 1);
+      log(`已解除綁定：L${layer} Key #${keyIdx}`);
+    } else {
+      existing.macro_id = selMacroIdx;
+      log(`已重新綁定：L${layer} Key #${keyIdx} → 巨集 #${selMacroIdx} (${macros[selMacroIdx].name})`);
+    }
+  } else {
+    if (selMacroIdx < 0 || !macros[selMacroIdx]){
+      alert('請先在左側選取或新增一個巨集，再點擊鍵盤按鍵綁定！');
+      return;
+    }
+    macroBindings.push({layer, key_index: keyIdx, macro_id: selMacroIdx});
+    log(`已綁定：L${layer} Key #${keyIdx} → 巨集 #${selMacroIdx} (${macros[selMacroIdx].name})`);
+  }
+  renderMacroLayerTabs(); renderMacroKeyboard(); renderMacroList();
+}
+
+function renderMacroList(){
+  document.getElementById('macroCountLbl').textContent = String(macros.length);
+  const box = document.getElementById('macroListBox'); box.innerHTML = '';
+  if (macros.length === 0){
+    box.innerHTML = '<div style="color:var(--muted);font-size:12px;padding:12px;text-align:center">尚無巨集。點擊「⬇️ 讀取鍵盤巨集」或「+ 新增巨集」開始！</div>';
+    return;
+  }
+  macros.forEach((m, idx)=>{
+    const binds = macroBindings.filter(b => b.macro_id === idx);
+    const bindStr = binds.length ? binds.map(b => `${META.layers[b.layer]?.short || ('L'+b.layer)}:${fmtKc(META.factory['0'][b.key_index])}`).join(', ') : '未綁定按鍵';
+    const div = document.createElement('div');
+    div.className = 'macro-item' + (idx === selMacroIdx ? ' active' : '');
+    div.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center">
+        <strong>#${idx} ${m.name || ('Macro '+(idx+1))}</strong>
+        <span style="font-size:11px;color:var(--muted)">${(m.steps||[]).length} 步 • ${macroDurationMs(m)}ms</span>
+      </div>
+      <div style="font-size:11px;color:${binds.length?'var(--amber)':'var(--muted)'};margin-top:4px">⚡ ${bindStr}</div>`;
+    div.onclick = ()=>{ selMacroIdx = idx; renderMacroList(); renderMacroKeyboard(); renderMacroSteps(); };
+    box.appendChild(div);
+  });
+}
+
+function renderMacroSteps(){
+  const nameIn = document.getElementById('macroNameInput');
+  const stats = document.getElementById('macroStats');
+  const list = document.getElementById('macroStepList');
+  list.innerHTML = '';
+  const m = macros[selMacroIdx];
+  if (!m){
+    nameIn.value = ''; nameIn.disabled = true;
+    stats.textContent = '請選取或新增一個巨集';
+    list.innerHTML = '<div style="color:var(--muted);font-size:12px;padding:16px;text-align:center">請先從左側選擇或新增巨集</div>';
+    return;
+  }
+  nameIn.disabled = false;
+  if (nameIn.value !== m.name) nameIn.value = m.name;
+  const steps = m.steps || [];
+  stats.textContent = `${steps.length} 步驟 • ${macroDurationMs(m)} ms • ${steps.length * 3} / 4000 B`;
+  if (steps.length === 0){
+    list.innerHTML = '<div style="color:var(--muted);font-size:12px;padding:16px;text-align:center">尚無步驟。點擊「🔴 開始錄製按鍵」、快速建立組合鍵或手動新增步驟！</div>';
+    return;
+  }
+  steps.forEach((st, i)=>{
+    const row = document.createElement('div');
+    row.className = 'step-row op-' + st.op;
+    const idxSpan = document.createElement('span');
+    idxSpan.style.cssText = 'color:var(--muted);width:26px;font-family:monospace';
+    idxSpan.textContent = String(i+1).padStart(2,'0');
+    row.appendChild(idxSpan);
+
+    const opSel = document.createElement('select');
+    [['down','⬇️ Key Down'],['up','⬆️ Key Up'],['delay','⏱️ Delay (ms)']].forEach(([v,lbl])=>{
+      const o = document.createElement('option'); o.value=v; o.textContent=lbl; if(st.op===v) o.selected=true; opSel.appendChild(o);
+    });
+    opSel.onchange = ()=>{
+      st.op = opSel.value;
+      if (st.op === 'delay'){ st.ms = st.ms || 10; delete st.code; }
+      else { st.code = st.code || 0xF004; delete st.ms; }
+      renderMacroSteps(); renderMacroList();
+    };
+    row.appendChild(opSel);
+
+    if (st.op === 'delay'){
+      const inp = document.createElement('input');
+      inp.type = 'number'; inp.min = 1; inp.max = 65535; inp.value = st.ms || 10; inp.style.width = '90px';
+      inp.onchange = ()=>{ st.ms = Math.max(1, Math.min(65535, Number(inp.value)||10)); renderMacroSteps(); renderMacroList(); };
+      row.appendChild(inp);
+      const u = document.createElement('span'); u.style.color='var(--muted)'; u.textContent='ms'; row.appendChild(u);
+    } else {
+      const kSel = document.createElement('select');
+      kSel.style.flex = '1';
+      let found = false;
+      for (const [code, short, desc] of MACRO_KEY_OPTIONS){
+        const o = document.createElement('option'); o.value=code; o.textContent=`${short} — ${desc} (0x${code.toString(16).toUpperCase()})`;
+        if (code === st.code){ o.selected=true; found=true; }
+        kSel.appendChild(o);
+      }
+      if (!found && st.code){
+        const o = document.createElement('option'); o.value=st.code; o.textContent=`Raw 0x${st.code.toString(16).toUpperCase()}`; o.selected=true; kSel.appendChild(o);
+      }
+      kSel.onchange = ()=>{ st.code = Number(kSel.value); };
+      row.appendChild(kSel);
+    }
+
+    const spacer = document.createElement('div'); spacer.style.flex = st.op==='delay'?'1':'0'; row.appendChild(spacer);
+    const btnUp = document.createElement('button'); btnUp.textContent='↑'; btnUp.style.padding='2px 7px';
+    btnUp.onclick = ()=>{ if(i>0){ [steps[i-1],steps[i]]=[steps[i],steps[i-1]]; renderMacroSteps(); } };
+    const btnDn = document.createElement('button'); btnDn.textContent='↓'; btnDn.style.padding='2px 7px';
+    btnDn.onclick = ()=>{ if(i<steps.length-1){ [steps[i+1],steps[i]]=[steps[i],steps[i+1]]; renderMacroSteps(); } };
+    const btnDel = document.createElement('button'); btnDel.textContent='✕'; btnDel.className='danger'; btnDel.style.padding='2px 7px';
+    btnDel.onclick = ()=>{ steps.splice(i,1); renderMacroSteps(); renderMacroList(); };
+    row.appendChild(btnUp); row.appendChild(btnDn); row.appendChild(btnDel);
+    list.appendChild(row);
+  });
+}
+
+function addNewMacro(){
+  macros.push({id: macros.length, name: `Macro ${macros.length+1}`, steps: []});
+  selMacroIdx = macros.length - 1;
+  renderMacroList(); renderMacroSteps(); renderMacroKeyboard();
+}
+
+function duplicateSelectedMacro(){
+  const m = macros[selMacroIdx]; if (!m) return;
+  macros.push({id: macros.length, name: m.name + ' (copy)', steps: m.steps.map(s => ({...s}))});
+  selMacroIdx = macros.length - 1;
+  renderMacroList(); renderMacroSteps();
+}
+
+function deleteSelectedMacro(){
+  if (selMacroIdx < 0 || !macros[selMacroIdx]) return;
+  if (!confirm(`確定刪除巨集 #${selMacroIdx} (${macros[selMacroIdx].name})？`)) return;
+  macros.splice(selMacroIdx, 1);
+  // Remove bindings to deleted macro and shift higher macro_ids down
+  macroBindings = macroBindings
+    .filter(b => b.macro_id !== selMacroIdx)
+    .map(b => b.macro_id > selMacroIdx ? {...b, macro_id: b.macro_id - 1} : b);
+  macros.forEach((m, i)=> m.id = i);
+  selMacroIdx = macros.length ? Math.min(selMacroIdx, macros.length - 1) : -1;
+  renderMacroLayerTabs(); renderMacroKeyboard(); renderMacroList(); renderMacroSteps();
+}
+
+function onMacroNameEdit(val){
+  if (macros[selMacroIdx]){ macros[selMacroIdx].name = val; renderMacroList(); renderMacroKeyboard(); }
+}
+
+function addMacroStep(op){
+  if (!macros[selMacroIdx]) addNewMacro();
+  const st = op === 'delay' ? {op:'delay', ms:10} : {op, code:0xF004};
+  macros[selMacroIdx].steps.push(st);
+  renderMacroSteps(); renderMacroList();
+}
+
+function clearMacroSteps(){
+  if (!macros[selMacroIdx]) return;
+  macros[selMacroIdx].steps = [];
+  renderMacroSteps(); renderMacroList();
+}
+
+function buildShortcutMacro(){
+  if (!macros[selMacroIdx]) addNewMacro();
+  const mods = [];
+  if (document.getElementById('scCtrl').checked) mods.push(0xF0E0);
+  if (document.getElementById('scShift').checked) mods.push(0xF0E1);
+  if (document.getElementById('scAlt').checked) mods.push(0xF0E2);
+  if (document.getElementById('scGui').checked) mods.push(0xF0E3);
+  const key = Number(document.getElementById('scKeySel').value);
+  const steps = [];
+  for (const mod of mods) steps.push({op:'down', code:mod});
+  if (mods.length) steps.push({op:'delay', ms:10});
+  steps.push({op:'down', code:key}, {op:'delay', ms:15}, {op:'up', code:key});
+  if (mods.length) steps.push({op:'delay', ms:10});
+  for (const mod of mods.slice().reverse()) steps.push({op:'up', code:mod});
+  macros[selMacroIdx].steps = steps;
+  renderMacroSteps(); renderMacroList();
+  log(`已套用組合鍵巨集步驟（${steps.length} 步）`);
+}
+
+function buildTextMacro(){
+  const txt = document.getElementById('txtMacroInput').value;
+  if (!txt) return;
+  if (!macros[selMacroIdx]) addNewMacro();
+  const dMs = Math.max(1, Number(document.getElementById('recDelayMs').value) || 10);
+  const steps = [];
+  for (const ch of txt){
+    const info = ASCII_TO_HID[ch];
+    if (!info) continue;
+    const [code, shift] = info;
+    if (shift){ steps.push({op:'down', code:0xF0E1}, {op:'delay', ms:5}); }
+    steps.push({op:'down', code}, {op:'delay', ms:dMs}, {op:'up', code});
+    if (shift){ steps.push({op:'delay', ms:5}, {op:'up', code:0xF0E1}); }
+    steps.push({op:'delay', ms:dMs});
+  }
+  macros[selMacroIdx].steps = steps;
+  renderMacroSteps(); renderMacroList();
+  log(`已將文字轉為 ${steps.length} 步巨集！`);
+}
+
+function toggleMacroRec(){
+  const btn = document.getElementById('btnRecMacro');
+  if (!isRecordingMacro){
+    if (!macros[selMacroIdx]) addNewMacro();
+    isRecordingMacro = true; recLastTs = 0;
+    btn.classList.add('recording'); btn.textContent = '⏹️ 停止錄製 (按下鍵盤任意鍵...)';
+    window.addEventListener('keydown', onRecKeyDown, true);
+    window.addEventListener('keyup', onRecKeyUp, true);
+    log('開始錄製鍵盤巨集... 完成後請按「⏹️ 停止錄製」。');
+  } else {
+    isRecordingMacro = false;
+    btn.classList.remove('recording'); btn.textContent = '🔴 開始錄製按鍵';
+    window.removeEventListener('keydown', onRecKeyDown, true);
+    window.removeEventListener('keyup', onRecKeyUp, true);
+    renderMacroSteps(); renderMacroList();
+    log('已停止錄製巨集。');
+  }
+}
+
+function _recordEvt(ev, op){
+  if (!isRecordingMacro || ev.repeat) return;
+  const code = DOM_CODE_TO_HID[ev.code];
+  if (!code) return;
+  ev.preventDefault(); ev.stopPropagation();
+  const m = macros[selMacroIdx];
+  const now = performance.now();
+  if (recLastTs > 0 && m.steps.length > 0){
+    const fixed = document.getElementById('recFixedDelay').checked;
+    const ms = fixed ? Math.max(1, Number(document.getElementById('recDelayMs').value)||10) : Math.max(1, Math.min(5000, Math.round(now - recLastTs)));
+    m.steps.push({op:'delay', ms});
+  }
+  recLastTs = now;
+  m.steps.push({op, code});
+  renderMacroSteps(); renderMacroList();
+}
+function onRecKeyDown(ev){ _recordEvt(ev, 'down'); }
+function onRecKeyUp(ev){ _recordEvt(ev, 'up'); }
+
+async function readMacrosHw(){
+  log('正在從鍵盤讀取全部板載巨集 (11 層)...');
+  const res = await fetch('/api/macros_read', {method:'POST'});
+  const data = await res.json();
+  if (!res.ok){ log('ERROR: '+data.error); alert(data.error); return; }
+  macros = data.macros || [];
+  macroBindings = data.bindings || [];
+  selMacroIdx = macros.length ? 0 : -1;
+  renderMacroLayerTabs(); renderMacroKeyboard(); renderMacroList(); renderMacroSteps();
+  log(`已讀取 ${macros.length} 個板載巨集、${macroBindings.length} 個按鍵綁定！`);
+}
+
+async function writeMacrosHw(){
+  log(`正在將 ${macros.length} 個巨集與 ${macroBindings.length} 個按鍵綁定寫入鍵盤 SPI Flash...`);
+  const res = await fetch('/api/macros_write', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({macros, bindings: macroBindings})
+  });
+  const data = await res.json();
+  if (!res.ok){ log('ERROR: '+data.error); alert(data.error); return; }
+  log(`✅ 已成功將 ${macros.length} 個巨集寫入鍵盤並立即生效！`);
+}
+
+async function clearMacrosHw(){
+  if (!confirm('確定清除鍵盤中所有板載巨集？原本綁定巨集的按鍵將會立即恢復成一般按鍵。')) return;
+  const res = await fetch('/api/macros_clear', {method:'POST'});
+  const data = await res.json();
+  if (!res.ok){ log('ERROR: '+data.error); alert(data.error); return; }
+  macros = []; macroBindings = []; selMacroIdx = -1;
+  renderMacroLayerTabs(); renderMacroKeyboard(); renderMacroList(); renderMacroSteps();
+  log('✅ 已清除所有板載巨集並立即恢復鍵盤按鍵配置！');
+}
+
+function exportMacrosJson(){
+  const blob = new Blob([JSON.stringify({device:'AnnePro 2D Macros', macros, bindings: macroBindings}, null, 2)], {type:'application/json'});
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'annepro2d_macros.json'; a.click();
+}
+
+function importMacrosJson(ev){
+  const f = ev.target.files[0]; if (!f) return;
+  const r = new FileReader();
+  r.onload = ()=>{
+    try{
+      const src = JSON.parse(r.result);
+      if (!Array.isArray(src.macros)) throw new Error('Missing macros array');
+      macros = src.macros.map((m, i)=>({id:i, name:String(m.name||`Macro ${i+1}`), steps:Array.isArray(m.steps)?m.steps:[]}));
+      macroBindings = Array.isArray(src.bindings) ? src.bindings : [];
+      selMacroIdx = macros.length ? 0 : -1;
+      renderMacroLayerTabs(); renderMacroKeyboard(); renderMacroList(); renderMacroSteps();
+      log(`已從 ${f.name} 匯入 ${macros.length} 個巨集！點擊「⬆️ 寫入鍵盤 Flash」套用到硬體。`);
+    }catch(e){ alert('Invalid Macro JSON: '+e); }
+  };
+  r.readAsText(f);
+}
+
 init();
 </script>
 </body>
@@ -1377,6 +2075,17 @@ def make_http_handler(patched_fw_path, stock_fw_path):
                             pass
                 self._send_json(200, {"normal": norm, "iap": iap, "devices": all_devs, "fw_hex": fw_hex})
                 return
+            if path == "/api/settings":
+                norm, _ = pick_device("normal")
+                if not norm or not norm["accessible"]:
+                    return self._send_json(200, {"tap_timeout_ms": 200, "connected": False})
+                with hw_lock:
+                    try:
+                        with AnnePro2DDevice(norm["path"], version=0x12) as dev:
+                            ms = dev.read_tap_timeout_ms()
+                        return self._send_json(200, {"tap_timeout_ms": ms, "connected": True})
+                    except Exception as e:
+                        return self._send_json(500, {"error": str(e)})
             self._send_json(404, {"error": "not found"})
 
         def do_POST(self):
@@ -1388,7 +2097,8 @@ def make_http_handler(patched_fw_path, stock_fw_path):
             except Exception:
                 body = {}
 
-            if path in ("/api/read_all", "/api/write_layers", "/api/rgb_preview", "/api/rgb_install", "/api/rgb_ctrl"):
+            if path in ("/api/read_all", "/api/write_layers", "/api/rgb_preview", "/api/rgb_install", "/api/rgb_ctrl",
+                        "/api/macros_read", "/api/macros_write", "/api/macros_clear", "/api/settings"):
                 norm, _ = pick_device("normal")
                 if not norm:
                     return self._send_json(400, {"error": "AnnePro 2D not connected in normal mode."})
@@ -1453,6 +2163,45 @@ def make_http_handler(patched_fw_path, stock_fw_path):
                             if act == "toggle": dev.light_toggle()
                             elif act == "bri_up": dev.light_brightness(True)
                             elif act == "bri_down": dev.light_brightness(False)
+                        return self._send_json(200, {"status": "ok"})
+                    except Exception as e:
+                        return self._send_json(500, {"error": str(e)})
+
+            if path == "/api/settings":
+                ms = int(body.get("tap_timeout_ms", 200))
+                with hw_lock:
+                    try:
+                        with AnnePro2DDevice(norm["path"], version=0x12) as dev:
+                            actual = dev.write_tap_timeout_ms(ms)
+                        return self._send_json(200, {"status": "ok", "tap_timeout_ms": actual})
+                    except Exception as e:
+                        return self._send_json(500, {"error": str(e)})
+
+            if path == "/api/macros_read":
+                with hw_lock:
+                    try:
+                        with AnnePro2DDevice(norm["path"], version=0x12) as dev:
+                            res = dev.read_macros(NUM_LAYERS)
+                        return self._send_json(200, res)
+                    except Exception as e:
+                        return self._send_json(500, {"error": str(e)})
+
+            if path == "/api/macros_write":
+                m_list = body.get("macros", [])
+                b_list = body.get("bindings", [])
+                with hw_lock:
+                    try:
+                        with AnnePro2DDevice(norm["path"], version=0x12) as dev:
+                            dev.write_macros(m_list, b_list, NUM_LAYERS)
+                        return self._send_json(200, {"status": "ok", "macros": len(m_list), "bindings": len(b_list)})
+                    except Exception as e:
+                        return self._send_json(500, {"error": str(e)})
+
+            if path == "/api/macros_clear":
+                with hw_lock:
+                    try:
+                        with AnnePro2DDevice(norm["path"], version=0x12) as dev:
+                            dev.clear_macros()
                         return self._send_json(200, {"status": "ok"})
                     except Exception as e:
                         return self._send_json(500, {"error": str(e)})
@@ -1563,6 +2312,61 @@ def cmd_flash(args):
     return 0
 
 
+def cmd_read_macros(args):
+    norm, _ = pick_device("normal")
+    if not norm:
+        print("ERROR: AnnePro 2D not connected in normal mode.", file=sys.stderr)
+        return 1
+    with AnnePro2DDevice(norm["path"], version=0x12) as dev:
+        data = dev.read_macros(NUM_LAYERS)
+    if args.output:
+        with open(args.output, "w") as f:
+            json.dump({"device": "AnnePro 2D Macros", **data}, f, indent=2, ensure_ascii=False)
+        print(f"Saved {len(data['macros'])} macro(s) and {len(data['bindings'])} binding(s) to {args.output}")
+    else:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_write_macros(args):
+    norm, _ = pick_device("normal")
+    if not norm:
+        print("ERROR: AnnePro 2D not connected in normal mode.", file=sys.stderr)
+        return 1
+    src = json.load(open(args.input))
+    macros = src.get("macros", [])
+    bindings = src.get("bindings", [])
+    with AnnePro2DDevice(norm["path"], version=0x12) as dev:
+        dev.write_macros(macros, bindings, NUM_LAYERS)
+    print(f"Wrote {len(macros)} macro(s) and {len(bindings)} binding(s) from {args.input} to keyboard SPI Flash.")
+    return 0
+
+
+def cmd_clear_macros(args):
+    norm, _ = pick_device("normal")
+    if not norm:
+        print("ERROR: AnnePro 2D not connected in normal mode.", file=sys.stderr)
+        return 1
+    with AnnePro2DDevice(norm["path"], version=0x12) as dev:
+        dev.clear_macros()
+    print("Cleared all onboard macros and restored keymap.")
+    return 0
+
+
+def cmd_tap_timeout(args):
+    norm, _ = pick_device("normal")
+    if not norm:
+        print("ERROR: AnnePro 2D not connected in normal mode.", file=sys.stderr)
+        return 1
+    with AnnePro2DDevice(norm["path"], version=0x12) as dev:
+        if args.ms is None:
+            print(f"Current TAP/Hold timeout: {dev.read_tap_timeout_ms()} ms")
+        else:
+            actual = dev.write_tap_timeout_ms(args.ms)
+            print(f"Updated TAP/Hold timeout to {actual} ms")
+    return 0
+
+
 def cmd_gui(args):
     handler = make_http_handler(args.patched_fw, args.stock_fw)
     socketserver.TCPServer.allow_reuse_address = True
@@ -1610,7 +2414,22 @@ def main():
     s_fl.add_argument("--iap-only", action="store_true")
     s_fl.set_defaults(func=cmd_flash)
 
-    s_gui = sub.add_parser("gui", help="Launch visual 11-Layer & Creative RGB Studio Web UI")
+    s_rm = sub.add_parser("read-macros", help="Read all onboard macros & 11-layer bindings from keyboard")
+    s_rm.add_argument("-o", "--output", default=None, help="Optional output JSON file")
+    s_rm.set_defaults(func=cmd_read_macros)
+
+    s_wm = sub.add_parser("write-macros", help="Write macros & bindings JSON to keyboard SPI Flash")
+    s_wm.add_argument("input")
+    s_wm.set_defaults(func=cmd_write_macros)
+
+    s_cm = sub.add_parser("clear-macros", help="Clear all onboard macros and immediately restore keymap")
+    s_cm.set_defaults(func=cmd_clear_macros)
+
+    s_tt = sub.add_parser("tap-timeout", help="Read or set TAP/Hold threshold in ms (50..2000)")
+    s_tt.add_argument("ms", type=int, nargs="?", default=None)
+    s_tt.set_defaults(func=cmd_tap_timeout)
+
+    s_gui = sub.add_parser("gui", help="Launch visual 11-Layer, Macro & Creative RGB Studio Web UI")
     s_gui.add_argument("--host", default="127.0.0.1")
     s_gui.add_argument("--port", type=int, default=8765)
     s_gui.add_argument("--no-browser", action="store_true")
