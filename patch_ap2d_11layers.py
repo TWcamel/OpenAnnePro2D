@@ -47,7 +47,7 @@ NUM_LAYERS = 11        # 0..10 (10 typing/FN layers + Layer 3 TAP)
 MAX_LAYER = NUM_LAYERS - 1
 KEYMAP_RAM_NEW = 0x20003A18  # 1342 B -> 0x20003A18..0x20003F55 (166 B free before 0x20003FFC)
 PRESSED_MASK_NEW = 0x200012A8  # 110 B -> 0x200012A8..0x20001315 (old freed keymap_ram in .bss)
-SYS_PATCH_FLAGS = 0x20001438  # 4 B -> +0: ep2_timed_out, +1: overlay_was_active, +2: liana_tx_lock, +3: rsvd
+SYS_PATCH_FLAGS = 0x20001438  # 4 B -> +0: ep2_timed_out, +1: overlay_was_active, +2: liana_tx_lock, +3: sleep_in_progress
 DUAL_ROLE_STATE = 0x20001440  # 28 B -> Rollover-safe TAP+MO/TG state machine & 4-event FIFO (freed .bss)
 # DUAL_ROLE_STATE layout:
 #   +0x00: uint8  state (0=IDLE, 1=PENDING, 2=HOLD_ACTIVE)
@@ -61,13 +61,22 @@ DUAL_ROLE_STATE = 0x20001440  # 28 B -> Rollover-safe TAP+MO/TG state machine & 
 #   +0x0A: uint8  pure_mo_prev (saved active_layer for non-TAP MO key)
 #   +0x0B: uint8  pure_mo_target (target layer of active non-TAP MO, or 0xFF)
 #   +0x0C..0x1B: uint32 q[4] = col | (row<<8) | (pressed<<16) | (src<<24)  [src: 0=norm, 1=bt_down, 2=bt_up]
-PWR_STATE = 0x20001460        # 16 B -> Power & smart SPI0 DMA state (freed .bss 0x20001460..0x2000146F)
+PWR_STATE = 0x20001460        # 16 B -> Power, smart SPI0 DMA & 32-bit LED sleep timer (freed .bss 0x20001460..0x2000146F)
 # PWR_STATE layout:
-#   +0x00: uint32 last_fb_hash (32-bit rolling hash of last DMA'd 210-B RGB framebuffer)
+#   +0x00: uint8  previous_frame_valid (bytes 1..3 reserved)
 #   +0x04: uint8  fb_skip_cnt (1 Hz failsafe counter for static/25fps SPI0 DMA skip)
 #   +0x05: uint8  led_force_push (set to 1 on LED wake/enable -> immediate SPI0 push)
 #   +0x06: uint8  usb_is_gated (1 when USB PHY PDWN + CKCU USBDEN gated OFF in BLE mode)
-#   +0x07: uint8  reserved
+#   +0x07: uint8  led_paused (restart on first eligible BLE/RGB-on poll)
+#   +0x08: uint32 last LED activity in RTOS ticks
+#   +0x0C: uint32 LED timeout in RTOS ticks
+# Hooks 20 and 25 moved Animate and Misc to larger stacks. Reuse only
+# their old stack buffers, leaving both task control blocks in place.
+PREVIOUS_FRAME = 0x200007AC  # 210 of 288 B, ends before Animate TCB at 0x200008CC
+IDLE_STACK_NEW = 0x20000010  # 256 B, ends at Misc TCB at 0x20000110
+RTOS_CLOCK = 0x200003D0      # +0: uint16 tick, +16: uint32 wrap count
+TICKS_PER_SEC = 100          # SysTick setup at 0xF126
+BLE_SLEEP_MIN_S, BLE_SLEEP_DEFAULT_S, BLE_SLEEP_MAX_S = 10, 60, 3600
 
 # Expanded FreeRTOS static stacks placed in verified unused bottom of 2,560-B MSP stack (0x20002A18..0x20003417)
 # Eliminates EVERY stack overflow/0-margin risk across ALL 12 FreeRTOS tasks while keeping 536 B MSP ISR stack!
@@ -402,7 +411,47 @@ class ThumbAsm:
         return bytes(out), self.labels
 
 
-def build_patch_code():
+def emit_led_dma_pack(a, stock):
+    """Compile the fixed 5x14 wiring table used at 0x1222C into Thumb copies."""
+    start = 0x123C4 - BASE_ADDR
+    wiring = stock[start:start + 70]
+    if len(wiring) != 70 or any(offset % 3 or offset + 3 > 216 for offset in wiring):
+        raise ValueError("Invalid stock RGB wiring table")
+    # Several unused positions share the same destination. The stock
+    # row-major loop leaves the last value there and never touches holes.
+    sources = {dst: pixel * 3 for pixel, dst in enumerate(wiring)}
+    a.label("patch_led_dma_pack")
+    # Use the exact snapshot we cached, even if a higher priority task
+    # clears the live framebuffer during the transfer setup.
+    a.ldr_lit(0, PREVIOUS_FRAME)
+    a.ldr_lit(1, 0x20002274 + 2)   # skip the two-byte SPI header
+    # The Thumb byte instructions address 0..31. Use even 30-byte
+    # windows so every RGB triple fits and halfwords stay aligned.
+    src_base = dst_base = 0
+    for dst, src in sorted(sources.items(), key=lambda item: (item[1] // 30, item[0])):
+        if src // 30 * 30 != src_base:
+            a.adds_i8(0, src // 30 * 30 - src_base)
+            src_base = src // 30 * 30
+        delta = dst // 30 * 30 - dst_base
+        if delta:
+            (a.adds_i8 if delta > 0 else a.subs_i8)(1, abs(delta))
+            dst_base += delta
+        channel = 0
+        while channel < 3:
+            x, y = src - src_base + channel, dst - dst_base + channel
+            if channel < 2 and not (x | y) & 1:
+                a.ldrh_i(2, 0, x)
+                a.strh_i(2, 1, y)
+                channel += 2
+            else:
+                a.ldrb_i(2, 0, x)
+                a.strb_i(2, 1, y)
+                channel += 1
+    a.bx_lr()
+    a.flush_pool()
+
+
+def build_patch_code(stock=None):
     a = ThumbAsm(PATCH_BASE)
 
     # ------------------------------------------------------------------
@@ -2265,20 +2314,25 @@ def build_patch_code():
 
     # ------------------------------------------------------------------
     # 21. First-Principles Battery & Bluetooth Power Engine (Hooks 38..44)
-    #     ZERO performance / latency sacrifice:
-    #       - Hook 38  : ARMv6-M WFI in Idle Hook (41 ns wake; >2,500x-100,000x less idle spin!)
-    #       - Hooks 39 : 14x faster BLE DeepSleep1 entry (1,470 ms -> ~100 ms; u16 wrap-safe!)
+    #       - Hook 38  : WFI in the idle hook
+    #       - Hooks 39 : BLE sleep handoff, wrap-safe key and UART grace periods
     #       - Hooks 40 : LIS2DH IMU on-demand Power-Down (20-50 uA -> 0.5 uA when Gamepad OFF!)
-    #       - Hooks 41 : Zero-leakage 5V LED rail (pin 0x1A) + Smart Hash-Delta SPI0 DMA Skip
+    #       - Hooks 41 : Zero-leakage 5V LED rail (pin 0x1A) + Exact Frame Compare SPI0 DMA Skip
     #       - Hooks 42 : W25X20CL External SPI NOR Flash Deep Power-Down (0xB9/0xAB: 20 uA -> 1 uA)
     #       - Hooks 43 : On-Demand SAR ADC Power Gating (100% -> 0.00005% = 2,000,000x duty cut!)
     #       - Hooks 44 : USB PHY PDWN/LPMODE + CKCU 48MHz USBDEN Clock Gate in BLE wireless mode!
     # ------------------------------------------------------------------
 
-    # Hook 38 @ 0x009C68: Idle Hook with ARMv6-M WFI (41 ns wakeup) & division-free sleep check
+    # Hook 38 @ 0x009C68: Idle hook with WFI and division-free sleep check
     a.label("patch_idle_hook")
     a.push([4], lr=True)
     a.ldr_lit(4, 0x20000000)
+    # Misc can block for up to 500 ms waiting for the BLE controller. Do
+    # not keep posting event 0x10 or count our sleep request as UART activity.
+    a.ldr_lit(0, SYS_PATCH_FLAGS)
+    a.ldrb_i(0, 0, 3)
+    a.cmp_i(0, 0)
+    a.bcc("ne", "ih_wfi")
     a.bl(0x00DA5E)                 # all sleep vetoes clear? (1=ready for DeepSleep, 0=awake)
     a.cmp_i(0, 1)
     a.bcc("ne", "ih_busy")
@@ -2291,12 +2345,12 @@ def build_patch_code():
     a.strh_i(1, 4, 0x0A)           # save for Thread Misc
     a.movs_i(0, 0x10)
     a.bl(0x00986A)                 # wake Thread Misc -> DeepSleep!
-    a.pop([4], pc=True)
+    a.b("ih_wfi")
     a.label("ih_busy")
     a.bl(0x0090B4)
     a.strh_i(0, 4, 8)              # update last_busy_tick = now
     a.label("ih_wfi")
-    # Cortex-M0+ Sleep Mode (SCB->SCR.SLEEPDEEP = 0): 41 ns wake on ANY IRQ/SysTick!
+    # Cortex-M0+ Sleep Mode (SCB->SCR.SLEEPDEEP = 0)
     a.ldr_lit(0, 0xE000ED10)       # SCB->SCR
     a.ldr_i(1, 0, 0)
     a.movs_i(2, 0x04)
@@ -2344,7 +2398,7 @@ def build_patch_code():
     a.movs_i(0, 0x82)
     a.lsls_i(0, 0, 1)              # 0x104 -> ringbuf @ 0x20001610
     a.adds_r(0, 5, 0)
-    a.bl(0x00DD1A)                 # TX ringbuf used?
+    a.bl("patch_ringbuf_used")     # avoid the legacy push {lr} trampoline
     a.cmp_i(0, 0)
     a.bcc("ne", "vu_active")
     a.ldrb_i(0, 5, 0)              # uart1_tx_busy?
@@ -2374,7 +2428,7 @@ def build_patch_code():
     a.movs_i(1, 0x30)
     a.ldrb_r(0, 4, 1)              # [0x20002730] == BLE sleep ACK?
     a.cmp_i(0, 0)
-    a.bcc("ne", "baw_done")        # ACK received -> enter DeepSleep1 IMMEDIATELY (~10 ms)!
+    a.bcc("ne", "baw_done")        # ACK received, proceed to the final veto check
     a.cmp_i(5, 0)
     a.bcc("eq", "baw_done")
     a.subs_i3(5, 5, 1)
@@ -2434,19 +2488,23 @@ def build_patch_code():
     a.push([4], lr=True)
     a.bl(0x00BCCA)                 # led_is_on?
     a.cmp_i(0, 0)
-    a.bcc("eq", "dslw_done")       # RGB OFF -> keep pin 0x1A = 0 (zero inrush/leakage!)
+    a.bcc("ne", "dslw_on")
+    # The rail was cut even if a Caps Lock indicator had it enabled.
+    # Let E422 restore a still-visible indicator on the next frame.
+    a.bl(0x00BD00)                 # LED_STATUS.powered = 0
+    a.pop([4], pc=True)
+    a.label("dslw_on")
     a.movs_i(0, 1)
     a.bl(0x00F0CC)                 # pin 0x1A = 1
     a.bl(0x00AA12)                 # wake LED driver
     a.ldr_lit(1, PWR_STATE)
     a.movs_i(0, 1)
     a.strb_i(0, 1, 5)              # led_force_push = 1
-    a.label("dslw_done")
     a.pop([4], pc=True)
 
     a.flush_pool()
 
-    # Hook 41c @ 0x013566: Smart Hash-Delta SPI0 DMA Skip (2x-50x less SPI0 DMA) + 60 ms RGB-OFF sleep!
+    # Hook 41c: skip redundant SPI0 DMA, with a 1 Hz refresh for static frames.
     a.label("patch_anim_smart_push_and_delay")
     a.push([4, 5, 6], lr=True)     # 16 B; preserves r4 (0x20000474)!
     a.cmp_i(0, 0)
@@ -2456,35 +2514,44 @@ def build_patch_code():
     a.bl(0x008EFC)
     a.pop([4, 5, 6], pc=True)
     a.label("aspd_on")
-    # Fast 32-bit rolling hash over 210-B framebuffer @ 0x20000530 (52 words + 1 halfword, ~5 us)
-    a.ldr_lit(4, 0x20000530)
-    a.movs_i(5, 52)
-    a.ldr_lit(0, 0x9E3779B9)
-    a.movs_i(6, 5)
-    a.label("aspd_hloop")
-    a.ldr_i(1, 4, 0)
-    a.adds_i3(4, 4, 4)
-    a.rors(0, 6)
-    a.eors(0, 1)
-    a.subs_i3(5, 5, 1)
-    a.bcc("ne", "aspd_hloop")
-    a.ldrh_i(1, 4, 0)              # final 2 bytes (208..209)
-    a.rors(0, 6)
-    a.eors(0, 1)
+    # Compare all 210 bytes. The v5 rotate/XOR folded identical changes
+    # 32 words apart into zero, occasionally suppressing a real update.
     a.ldr_lit(4, PWR_STATE)
-    a.ldrb_i(1, 4, 5)              # led_force_push?
-    a.cmp_i(1, 0)
+    a.ldrb_i(0, 4, 5)
+    a.cmp_i(0, 0)
     a.bcc("ne", "aspd_push")
-    a.ldr_i(1, 4, 0)               # last_fb_hash
+    a.ldrb_i(0, 4, 0)
+    a.cmp_i(0, 0)
+    a.bcc("eq", "aspd_push")
+    a.ldr_lit(5, 0x20000530)
+    a.ldr_lit(6, PREVIOUS_FRAME)
+    a.movs_i(2, 4)
+    a.label("aspd_compare")
+    for off in range(0, 52, 4):    # 4 blocks of 13 aligned words
+        a.ldr_i(0, 5, off)
+        a.ldr_i(1, 6, off)
+        a.cmp_r(0, 1)
+        a.bcc("ne", "aspd_push")
+    a.adds_i8(5, 52)
+    a.adds_i8(6, 52)
+    a.subs_i3(2, 2, 1)
+    a.bcc("ne", "aspd_compare")
+    a.ldrh_i(0, 5)
+    a.ldrh_i(1, 6)
     a.cmp_r(0, 1)
     a.bcc("ne", "aspd_push")
-    a.ldrb_i(1, 4, 4)              # fb_skip_cnt
+    a.ldrb_i(1, 4, 4)
     a.adds_i3(1, 1, 1)
     a.strb_i(1, 4, 4)
-    a.cmp_i(1, 50)                 # 1 Hz failsafe refresh (50 * 20ms = 1s)
+    a.cmp_i(1, 50)
     a.bcc("lo", "aspd_delay")
     a.label("aspd_push")
-    a.str_i(0, 4, 0)               # save last_fb_hash
+    a.ldr_lit(0, PREVIOUS_FRAME)
+    a.ldr_lit(1, 0x20000530)
+    a.movs_i(2, 210)
+    a.bl(0x0057AC)                 # stock aligned memcpy
+    a.movs_i(0, 1)
+    a.strb_i(0, 4)
     a.movs_i(1, 0)
     a.strb_i(1, 4, 4)              # fb_skip_cnt = 0
     a.strb_i(1, 4, 5)              # led_force_push = 0
@@ -2492,7 +2559,6 @@ def build_patch_code():
     a.label("aspd_delay")
     a.movs_i(0, 2)
     a.bl(0x008EFC)                 # vTaskDelay(2) = 20 ms (full 50 Hz / 25 fps smoothness!)
-    a.bl(0x00AFB2)                 # keep exact Veto_LED sleepTimeout counter
     a.pop([4, 5, 6], pc=True)
 
     # Hook 42a @ 0x00F3A4: DeepSleep Entry -> LED OFF + W25X20CL SPI Flash Deep Power-Down (0xB9)!
@@ -2586,7 +2652,189 @@ def build_patch_code():
     a.bl(0x00B884)                 # original DPPUEN = 0 for 50ms re-enum pulse!
     a.pop([4], pc=True)
 
+    # ------------------------------------------------------------------
+    # 22. BLE RGB-on idle timeout. Stock AF9C tested *ticks* against
+    # 3601 seconds, and both halfwords at 0x20002990 wrapped after 655 s.
+    # Use the scheduler clock, independent of frame rate and thread delays.
+    # ------------------------------------------------------------------
+    a.label("patch_get_idle_stack")
+    a.mov_r(1, 0)
+    a.adds_i8(1, 128)              # original TCB = 0x2000254C + 128
+    a.ldr_lit(0, IDLE_STACK_NEW)
+    a.bx_lr()
+
+    a.label("patch_get_sleep_payload")
+    a.ldrb_i(0, 1)
+    a.ldrb_i(1, 1, 1)
+    a.lsls_i(1, 1, 8)
+    a.orrs(0, 1)
+    a.bx_lr()
+
+    # The normal firmware version stays 3.08. Only an opt-in AP2D read
+    # asks for the extension. r0 points to 16 bytes of caller scratch
+    # space with seconds already in bytes 0..1, r4 is the request.
+    a.label("patch_sleep_read_response")
+    a.ldr_i(2, 4, 0x18)
+    a.str_i(0, 4, 0x18)
+    a.movs_i(1, 2)
+    a.ldrh_i(3, 4, 4)
+    a.cmp_i(3, 6)                  # cmd + subcmd + "AP2D"
+    a.bcc("ne", "sleep_read_done")
+    for i, byte in enumerate(b"AP2D"):
+        a.ldrb_i(3, 2, i)
+        a.cmp_i(3, byte)
+        a.bcc("ne", "sleep_read_done")
+    for i, byte in enumerate(b"AP2D\x06", start=2):
+        a.movs_i(3, byte)
+        a.strb_i(3, 0, i)
+    a.movs_i(1, 7)
+    a.label("sleep_read_done")
+    a.bx_lr()
+
+    a.label("patch_led_now")
+    a.ldr_lit(3, RTOS_CLOCK)
+    a.label("led_clock_retry")
+    a.ldrh_i(1, 3, 16)             # low half of the wrap count (0x8FFC)
+    a.ldrh_i(0, 3, 0)              # 16-bit tick (0x8F3C)
+    a.ldrh_i(2, 3, 16)
+    a.cmp_r(1, 2)
+    a.bcc("ne", "led_clock_retry") # SysTick interrupted the snapshot
+    a.lsls_i(1, 1, 16)
+    a.orrs(0, 1)
+    a.bx_lr()
+
+    # Boot and HID use the same conversion. Never STRH to odd cfg+0x0B.
+    a.label("patch_led_sleep_set_secs")
+    a.cmp_i(0, BLE_SLEEP_MIN_S)
+    a.bcc("lo", "led_default")
+    a.ldr_lit(1, BLE_SLEEP_MAX_S)
+    a.cmp_r(0, 1)
+    a.bcc("ls", "led_valid")
+    a.label("led_default")
+    a.movs_i(0, BLE_SLEEP_DEFAULT_S)
+    # Normalize the RAM slot for subsequent reads, without erasing Flash.
+    a.ldr_lit(1, 0x2000000C)
+    a.ldr_i(1, 1)
+    a.strb_i(0, 1, 11)
+    a.movs_i(2, 0)
+    a.strb_i(2, 1, 12)
+    a.label("led_valid")
+    a.movs_i(1, TICKS_PER_SEC)
+    a.muls(0, 1)
+    a.ldr_lit(1, PWR_STATE)
+    a.str_i(0, 1, 12)
+    # Fall through. Also called by the matrix task and the wake path.
+    a.label("patch_led_idle_reset")
+    a.push([4], lr=True)
+    a.bl("patch_led_now")
+    a.ldr_lit(4, PWR_STATE)
+    a.str_i(0, 4, 8)
+    a.movs_i(0, 0)
+    a.strb_i(0, 4, 7)
+    a.pop([4], pc=True)
+
+    # 0xDA5E short-circuits on the first veto. The mode check at 0x9CC6
+    # therefore has to invalidate wired time even when AF66 never runs.
+    # The two GPIO refresh calls at 0x9CC8/0x9CCC still run before this.
+    a.label("patch_veto_mode")
+    a.ldr_lit(0, 0x20000000)
+    a.ldrh_i(0, 0)                 # low byte BLE switch, high byte USB
+    a.cmp_i(0, 1)
+    a.bcc("ne", "led_pause_veto")
+    a.movs_i(0, 0)
+    a.bx_lr()
+    a.label("led_pause_veto")
+    a.ldr_lit(1, PWR_STATE)
+    a.movs_i(0, 1)
+    a.strb_i(0, 1, 7)
+    a.bx_lr()
+
+    # LED_STATUS in r0, preserved. r1 = low battery, r2 = work that
+    # must finish before sleep, r3 = visible Caps Lock (Z when hidden).
+    # Lock bits can stay set indefinitely and are not input activity.
+    a.label("patch_led_flags")
+    a.movs_i(1, 0x27)
+    a.ldrb_r(1, 0, 1)
+    a.ldrb_i(2, 0, 0x14)           # battery bar
+    a.orrs(2, 1)
+    a.ldrb_i(3, 0, 0x1C)           # gamepad
+    a.orrs(2, 3)
+    a.movs_i(3, 0x20)
+    a.ldrb_r(3, 0, 3)              # BLE pairing
+    a.orrs(2, 3)
+    a.bcc("ne", "led_caps_hidden")
+    a.ldrb_i(3, 0, 0x11)
+    a.cmp_i(3, 2)                  # mode 0 = one key, 1 = full, 2 = off
+    a.bcc("hs", "led_caps_hidden")
+    a.ldrb_i(3, 0, 8)
+    a.cmp_i(3, 0)
+    a.bx_lr()
+    a.label("led_caps_hidden")
+    a.movs_i(3, 0)
+    a.bx_lr()
+
+    a.label("patch_veto_led")
+    a.push([4], lr=True)
+    a.ldr_lit(4, PWR_STATE)
+    a.bl(0x009476)                 # USB may have changed after the mode check
+    a.cmp_i(0, 0)
+    a.bcc("ne", "led_pause")
+    a.ldr_lit(0, 0x20002894)       # long macro delays still need the SPI Flash
+    a.ldrb_i(0, 0)
+    a.cmp_i(0, 1)
+    a.bcc("eq", "led_pause")
+    a.ldr_lit(0, 0x20002734)       # LED_STATUS, as returned by BCC6
+    a.bl("patch_led_flags")
+    a.cmp_i(2, 0)
+    a.bcc("ne", "led_pause")
+    a.ldrb_i(0, 0)                 # main RGB switch
+    a.cmp_i(0, 0)
+    a.bcc("eq", "led_off")
+    a.ldrb_i(0, 4, 7)
+    a.cmp_i(0, 0)
+    a.bcc("ne", "led_resume")
+    a.ldr_i(4, 4, 8)               # sample activity before reading the clock
+    a.bl("patch_led_now")
+    a.subs_r(0, 0, 4)              # unsigned elapsed, including 32-bit rollover
+    a.ldr_lit(1, PWR_STATE)
+    a.ldr_i(2, 1, 8)
+    a.cmp_r(2, 4)                  # key arrived while reading the clock
+    a.bcc("ne", "led_veto")
+    a.ldr_i(1, 1, 12)
+    a.cmp_r(0, 1)
+    a.bcc("lo", "led_veto")
+    a.movs_i(0, 0)                 # expired, allow all subsequent sleep rechecks
+    a.pop([4], pc=True)
+    a.label("led_off")
+    a.movs_i(1, 1)
+    a.strb_i(1, 4, 7)
+    a.pop([4], pc=True)            # r0 = 0, keep fast RGB-off sleep
+    a.label("led_resume")
+    a.bl("patch_led_idle_reset")
+    a.label("led_veto")
+    a.movs_i(0, 1)
+    a.pop([4], pc=True)
+    a.label("led_pause")
+    a.bl("led_pause_veto")
+    a.pop([4], pc=True)
+
+    # 0xDAD6 is the only caller of F360. Cover all exit paths, including
+    # a missing BLE ACK and a veto during the pre-sleep delay.
+    a.label("patch_run_sleep")
+    a.push([4], lr=True)
+    a.ldr_lit(4, SYS_PATCH_FLAGS)
+    a.movs_i(1, 1)
+    a.strb_i(1, 4, 3)
+    a.bl(0x00F360)
+    a.movs_i(1, 0)
+    a.strb_i(1, 4, 3)
+    a.pop([4], pc=True)
+
     a.flush_pool()
+    if stock is None:
+        with open(STOCK_BIN, "rb") as source:
+            stock = source.read()
+    emit_led_dma_pack(a, stock)
     emit_rgb_effects(a)
     return a.assemble()
 
@@ -2595,8 +2843,9 @@ def verify_and_patch(buf, addr, expected_hex, new_bytes, desc):
     off = addr - BASE_ADDR
     exp = bytes.fromhex(expected_hex)
     actual = bytes(buf[off:off+len(exp)])
-    assert actual == exp, f"[{desc}] @0x{addr:06x} mismatch! expected={exp.hex()} actual={actual.hex()}"
-    assert len(new_bytes) == len(exp), f"[{desc}] length mismatch: {len(new_bytes)} vs {len(exp)}"
+    if actual != exp or len(new_bytes) != len(exp):
+        raise ValueError(f"[{desc}] invalid patch at 0x{addr:06x}: expected={exp.hex()} "
+                         f"actual={actual.hex()} replacement={new_bytes.hex()}")
     buf[off:off+len(new_bytes)] = new_bytes
     print(f"  [OK] 0x{addr:06x} ({len(new_bytes):2d} B): {desc}")
 
@@ -2604,7 +2853,8 @@ def verify_and_patch(buf, addr, expected_hex, new_bytes, desc):
 def main():
     raw = open(STOCK_BIN, "rb").read()
     sha = hashlib.sha256(raw).hexdigest()
-    assert sha == STOCK_SHA256, f"Stock firmware SHA-256 mismatch: {sha}"
+    if sha != STOCK_SHA256:
+        raise ValueError(f"Stock firmware SHA-256 mismatch: {sha}")
     print(f"Verified stock AP2D 3.08 KEY_APP.bin: {len(raw)} B, SHA-256={sha}")
 
     # Pad to PATCH_BASE (0x14000) with 0xFF
@@ -2613,7 +2863,7 @@ def main():
     buf = bytearray(raw) + bytearray([0xFF] * pad_len)
 
     # Assemble patch code cave at PATCH_BASE
-    patch_code, labels = build_patch_code()
+    patch_code, labels = build_patch_code(raw)
     print(f"Assembled patch code cave @ 0x{PATCH_BASE:06x}: {len(patch_code)} bytes")
     for k, v in sorted(labels.items(), key=lambda kv: kv[1]):
         if not k.startswith("__lit"):
@@ -2986,6 +3236,9 @@ def main():
     verify_and_patch(buf, 0x00A4C4, "80b5 fef7f5fd 1249", h39a, "Veto_KeyMatrix -> 60 ms grace + DUAL_ROLE guard + u16 wrap fix")
     h39b = struct.pack("<H", 0xB510) + encode_bl(0x00CDC2, labels["patch_veto_uart"]) + struct.pack("<H", 0xBD10)
     verify_and_patch(buf, 0x00CDC0, "38b5 fcf777f9 0400", h39b, "Veto_UART -> 60 ms grace + u16 wrap fix")
+    # Misc used modulo 65535 on wrap, losing the tick from 0xFFFF to 0.
+    # Reuse its existing SUBS / UXTH sequence for both cases.
+    verify_and_patch(buf, 0x009922, "8842", encode_b(0x009922, 0x009928), "Misc settle time -> unsigned tick delta")
     verify_and_patch(buf, 0x00992C, "0229", struct.pack("<H", 0x2900), "Thread Misc -> eliminate redundant 30 ms settle lag")
     verify_and_patch(buf, 0x00F364, "3220", struct.pack("<H", 0x2002), "DeepSleep pre-delay -> 500 ms -> 20 ms")
     h39e = struct.pack("<H", 0x4620) + encode_bl(0x00F384, labels["patch_ble_ack_wait"])  # mov r0, r4; bl patch_ble_ack_wait
@@ -2995,13 +3248,13 @@ def main():
     verify_and_patch(buf, 0x00B1AA, "00f07af8", encode_bl(0x00B1AA, labels["patch_imu_boot_powerdown"]), "IMU boot -> init then LIS2DH Power-Down (0.5 uA)")
     verify_and_patch(buf, 0x00B160, "00f04afe", encode_bl(0x00B160, labels["patch_gamepad_imu_power"]), "Gamepad toggle -> on-demand LIS2DH wake / 0.5 uA Power-Down")
 
-    # Hooks 41a-41c: Zero-Leakage 5V LED Power Rail (pin 0x1A) + Smart Hash-Delta SPI0 DMA Skip + 60 ms RGB-OFF sleep!
+    # Hooks 41a-41c: Zero-Leakage 5V LED Power Rail (pin 0x1A) + Exact Frame Compare SPI0 DMA Skip + 60 ms RGB-OFF sleep!
     h41a = struct.pack("<H", 0xB510) + encode_bl(0x0123B2, labels["patch_led_hw_power"]) + struct.pack("<HH", 0xBD10, 0xBF00)
     verify_and_patch(buf, 0x0123B0, "80b5 0028 02d1 fff7d0ff", h41a, "LED hw power -> cut 5V rail (pin 0x1A) to 0 uA when RGB OFF")
     h41b = encode_bl(0x00F0BC, labels["patch_deepsleep_led_wake"]) + struct.pack("<HHH", 0xBF00, 0xBF00, 0xBF00)
     verify_and_patch(buf, 0x00F0BC, "0120 00f005f8 fbf7a6fc", h41b, "DeepSleep wake -> keep 5V LED rail OFF when RGB is OFF")
     h41c = encode_bl(0x013566, labels["patch_anim_smart_push_and_delay"]) + struct.pack("<H", 0xBF00) * 7
-    verify_and_patch(buf, 0x013566, "0028 01d0 fef753fe 0220 f5f7c4fc f7f71dfd", h41c, "Thread Animate -> smart hash-delta SPI0 DMA skip + 60 ms RGB-OFF sleep")
+    verify_and_patch(buf, 0x013566, "0028 01d0 fef753fe 0220 f5f7c4fc f7f71dfd", h41c, "Thread Animate -> exact framebuffer SPI0 DMA skip + 60 ms RGB-OFF sleep")
 
     # Hooks 42a-42b: W25X20CL External SPI NOR Flash Deep Power-Down (0xB9/0xAB) during DeepSleep!
     verify_and_patch(buf, 0x00F3A4, "fff782fe", encode_bl(0x00F3A4, labels["patch_deepsleep_enter_periph"]), "DeepSleep entry -> W25X20CL Deep Power-Down (0xB9 -> 1 uA)")
@@ -3018,6 +3271,78 @@ def main():
     verify_and_patch(buf, 0x00BFF6, "fff745fc", encode_bl(0x00BFF6, labels["patch_usb_phy_gate_off"]), "USB unplugged #2 -> USB PHY PDWN/LPMODE + CKCU USBDEN gate OFF")
     verify_and_patch(buf, 0x00BFD2, "fff757fc", encode_bl(0x00BFD2, labels["patch_usb_phy_gate_on"]), "USB plugged in -> restore CKCU USBDEN + clear PHY PDWN/LPMODE")
 
+    # Hook 45. Retain the stock entry points and 8-byte stack alignment.
+    for addr, expected, label in (
+        (0x00AF66, "10b5 fef785fa 0128", "patch_veto_led"),
+        (0x00AFAA, "0020 0849 0880 7047", "patch_led_idle_reset"),
+        (0x00AFBC, "6421 4843 0349 4880", "patch_led_sleep_set_secs"),
+    ):
+        stub = struct.pack("<H", 0xB510) + encode_bl(addr + 2, labels[label]) + struct.pack("<H", 0xBD10)
+        verify_and_patch(buf, addr, expected, stub, label)
+    # Boot already unpacked cfg[11:13] into r1. Skip the entire u16 conversion.
+    boot = struct.pack("<H", 0x4608) + encode_bl(0x00AACE, labels["patch_led_sleep_set_secs"]) + encode_b(0x00AAD2, 0x00AADE)
+    verify_and_patch(buf, 0x00AACC, "6420 4143 6180 fa20", boot, "BLE sleep seconds at boot")
+    mode = encode_bl(0x009CD0, labels["patch_veto_mode"]) + struct.pack("<H", 0xBD02)
+    verify_and_patch(buf, 0x009CD0, "fff7d1fb 0028", mode, "Restart RGB idle time on return to BLE")
+
+    # Hook 46. Clear the ACK *before* sending the request, so an immediate
+    # controller reply cannot be lost. Keep both stock DA5E veto rechecks.
+    request = bytes.fromhex("3020 2554") + encode_bl(0x00F37E, 0x009CE8)
+    verify_and_patch(buf, 0x00F37A, "faf7b5fc 3020 2554", request, "Clear stale ACK before BLE sleep request")
+    verify_and_patch(buf, 0x00DAD6, "01f043fc", encode_bl(0x00DAD6, labels["patch_run_sleep"]), "Idle WFI during BLE sleep handshake")
+
+    # Hook 47. Slot 3 is the odd-addressed, two-byte little-endian field.
+    # A single Liana write contains cmd, subcmd, lo, hi. Check its length
+    # before reading. Reuse the stock slot API and avoid redundant erases.
+    cfg = ThumbAsm(0x009BA8)
+    cfg.ldrh_i(0, 4, 4)
+    cfg.cmp_i(0, 4)
+    cfg.bcc("ne", 0x009BF2)
+    cfg.bl(labels["patch_get_sleep_payload"])
+    cfg.mov_from_sp(1)
+    cfg.strh_i(0, 1)
+    cfg.subs_i8(0, BLE_SLEEP_MIN_S)
+    # Fall through to the original unsigned range check at 0x9BB8.
+    assert struct.unpack_from("<I", raw, 0x9D50 - BASE_ADDR)[0] == BLE_SLEEP_MAX_S - BLE_SLEEP_MIN_S + 1
+    verify_and_patch(buf, 0x009BA8, "0878 4978 0902 0143 6846 0180 0088 0a38",
+                     cfg.assemble()[0], "Validate sleep payload size before reading")
+    save = ThumbAsm(0x009BC8)
+    save.mov_from_sp(1)
+    save.ldrh_i(0, 1)              # requested seconds
+    save.ldrh_i(2, 1, 2)           # old seconds from 0x96D0
+    save.cmp_r(0, 2)
+    save.bcc("eq", 0x009BD8)       # apply to timer, skip Flash when unchanged
+    save.movs_i(0, 3)
+    save.bl(0x009670)
+    verify_and_patch(buf, 0x009BC8, "6846 0088 6946 4880 891c 0320 fff74cfd",
+                     save.assemble()[0], "Skip unchanged sleep slot writes")
+
+    # Hook 48. The stock 128 B idle stack is too small for DA5E plus a
+    # preempting exception and PendSV context save. Hook 25 freed 256 B.
+    verify_and_patch(buf, 0x00C818, "0100 8031", encode_bl(0x00C818, labels["patch_get_idle_stack"]),
+                     "Idle stack -> old Misc buffer, original TCB preserved")
+    verify_and_patch(buf, 0x00C826, "2022", struct.pack("<H", 0x2240), "Idle stack size -> 256 B")
+
+    # Hook 49. E422 used all three host lock bits to power the LEDs,
+    # but only Caps Lock has a renderer. E488 must also keep advancing
+    # timed battery and pairing overlays when Caps Lock is latched.
+    flags = encode_bl(0x00E428, labels["patch_led_flags"])
+    flags += struct.pack("<H", 0x4313) + encode_b(0x00E42E, 0x00E446)  # orrs r3, r2
+    verify_and_patch(buf, 0x00E428, "2721 415c 027a 037c", flags, "Power only visible indicators")
+    verify_and_patch(buf, 0x00E4C2, "017a 0029", encode_bl(0x00E4C2, labels["patch_led_flags"]),
+                     "Timed indicators take priority over Caps Lock")
+
+    # Hook 50. Keep stock SPI header, chip select and 218-byte PDMA
+    # submission. Only replace the per-frame lookup and 70 memcpy calls.
+    pack = encode_bl(0x012216, labels["patch_led_dma_pack"]) + encode_b(0x01221A, 0x01226C)
+    verify_and_patch(buf, 0x012216, "0027 22e0 3a00", pack, "Compile fixed RGB wiring into aligned copies")
+
+    # Hook 51. Old clients still get exactly two bytes.
+    verify_and_patch(buf, 0x009B9C, "a061 0221", encode_bl(0x009B9C, labels["patch_sleep_read_response"]),
+                     "Opt-in v6 identification on BLE timeout read")
+
+    if BASE_ADDR + len(buf) > 0x20000:
+        raise ValueError("Output exceeds 128KB HT32F52352 Internal Flash")
     with open(OUT_BIN, "wb") as f:
         f.write(buf)
     out_sha = hashlib.sha256(buf).hexdigest()
@@ -3025,8 +3350,6 @@ def main():
     print(f"  Size   : {len(buf)} bytes (0x{BASE_ADDR:06x}..0x{BASE_ADDR+len(buf)-1:06x}, fits cleanly in 128KB Flash <= 0x1FFFF)")
     print(f"  SHA-256: {out_sha}")
 
-    # Sanity-check binary boundaries
-    assert BASE_ADDR + len(buf) <= 0x20000, "Output exceeds 128KB HT32F52352 Internal Flash!"
     print("\n--- Disassembly Audit of 0x00E2F8 RGB Hook ---")
     print(disasm_range(buf, 0x00E2F8, 0x00E32A, BASE_ADDR))
 
