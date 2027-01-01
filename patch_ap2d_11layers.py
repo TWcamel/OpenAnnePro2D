@@ -47,6 +47,16 @@ NUM_LAYERS = 11        # 0..10 (10 typing/FN layers + Layer 3 TAP)
 MAX_LAYER = NUM_LAYERS - 1
 KEYMAP_RAM_NEW = 0x20003A18  # 1342 B -> 0x20003A18..0x20003F55 (166 B free before 0x20003FFC)
 PRESSED_MASK_NEW = 0x200012A8  # 110 B -> 0x200012A8..0x20001315 (old freed keymap_ram in .bss)
+SYS_PATCH_FLAGS = 0x20001438  # 4 B -> +0: ep2_timed_out (right after LAYER_IND_STATE @ 0x20001430..0x20001437)
+
+# Expanded FreeRTOS static stacks placed in verified unused bottom of 2,560-B MSP stack (0x20002A18..0x20003417)
+# Eliminates EVERY stack overflow/0-margin risk across ALL 12 FreeRTOS tasks while keeping 536 B MSP ISR stack!
+KBD_STACK_NEW = 0x20002A20    # 448 B (0x70 words, up from 256 B; worst-case 380 B -> +68 B margin)
+PROTO_STACK_NEW = 0x20002BE0  # 448 B (0x70 words, up from 256 B; worst-case 384 B -> +64 B margin)
+TAP_STACK_NEW = 0x20002DA0    # 416 B (0x68 words, up from 256 B; worst-case 364 B -> +52 B margin)
+ANIM_STACK_NEW = 0x20002F40   # 384 B (0x60 words, up from 288 B; worst-case 272 B -> +112 B margin)
+MISC_STACK_NEW = 0x200030C0   # 320 B (0x50 words, up from 256 B; worst-case 256 B -> +64 B margin)
+# Remaining pure MSP Boot & ISR stack: 0x20003200..0x20003417 (536 B; deepest ISR=152 B, 3-nested=384 B)
 
 
 def encode_bl(from_addr, to_addr):
@@ -535,7 +545,9 @@ def build_patch_code():
     # 6. patch_release_held_layers_1_to_10(r0=pos) (called from Sites B & C)
     #    - Loops layer = 1..10 (skipping 3 = TAP)
     #    - If bit (1 << col) is set in PRESSED_MASK_NEW[layer][row]:
-    #        clears bit, fetches get_keycode(layer, pos), calls process_key_up(kc, pos, pos)
+    #        always clears bit; if layer != active_layer, fetches get_keycode(layer, pos)
+    #        and calls process_key_up(kc, pos, pos).
+    #        (Prevents stuck keys on MO release AND direct TG(La) -> TG(Lb) transitions!)
     # ------------------------------------------------------------------
     a.label("patch_release_held_layers_1_to_10")
     a.push([3, 4, 5, 6, 7], lr=True)
@@ -567,6 +579,11 @@ def build_patch_code():
     a.bcc("eq", "rel_next")
     a.bics(1, 2)
     a.strh_i(1, 0, 0)
+    # If layer == active_layer (nonzero), handle_key_event (0x6620..0x6630) ALREADY released it!
+    a.ldr_lit(0, 0x200026FA)
+    a.ldrb_i(0, 0, 0)
+    a.cmp_r(0, 4)
+    a.bcc("eq", "rel_next")
     # get_keycode(r0=layer, r1=pos)
     a.mov_r(0, 4)
     a.mov_r(1, 5)
@@ -651,6 +668,245 @@ def build_patch_code():
     a.bx_lr()
 
     a.flush_pool()
+
+    # ------------------------------------------------------------------
+    # 10. Expanded FreeRTOS Stack Address Getters (Hooks 18, 19, 20, 24, 25)
+    # ------------------------------------------------------------------
+    a.label("patch_get_kbd_stack")
+    a.ldr_lit(0, KBD_STACK_NEW)
+    a.bx_lr()
+
+    a.label("patch_get_proto_stack")
+    a.ldr_lit(0, PROTO_STACK_NEW)
+    a.bx_lr()
+
+    a.label("patch_get_tap_stack")
+    a.ldr_lit(0, TAP_STACK_NEW)
+    a.bx_lr()
+
+    a.label("patch_get_anim_stack")
+    a.ldr_lit(0, ANIM_STACK_NEW)
+    a.bx_lr()
+
+    a.label("patch_get_misc_stack")
+    a.ldr_lit(0, MISC_STACK_NEW)
+    a.bx_lr()
+
+    # ------------------------------------------------------------------
+    # 11. patch_usb_ep2_wait() (Hook 14 @ 0x00944C inside usb_ep2_tx)
+    #     Eliminates the FATAL stock 3.08 infinite spinlock when Linux
+    #     has no /dev/hidraw reader polling Vendor EP2 IN!
+    #     Returns r0 = 1 (ready to write EP2) or r0 = 0 (drop cleanly).
+    #     Self-healing: the moment a host app opens hidraw and drains EP2,
+    #     usb_is_ep_busy(2, 0) == 0 clears ep2_timed_out immediately!
+    # ------------------------------------------------------------------
+    a.label("patch_usb_ep2_wait")
+    a.push([4, 5, 6], lr=True)      # 16 B = 8-byte aligned
+    a.ldr_lit(6, SYS_PATCH_FLAGS)
+    # Fast check: EP2 already idle?
+    a.movs_i(0, 2); a.movs_i(1, 0)
+    a.bl(0x00BAF8)
+    a.cmp_i(0, 0)
+    a.bcc("eq", "ep2_ready")
+    # If previous EP2 send timed out (no host polling EP2), fast-drop in 0 ms!
+    a.ldrb_i(0, 6, 0)
+    a.cmp_i(0, 0)
+    a.bcc("ne", "ep2_drop")
+    # First busy encounter: wait up to 3 ticks (~30 ms), yielding via vTaskDelay(1)
+    a.movs_i(4, 3)
+    a.label("ep2_outer")
+    a.movs_i(5, 64)
+    a.label("ep2_inner")
+    a.bl(0x00C9F8)                  # USB state == CONFIGURED (6)?
+    a.cmp_i(0, 6)
+    a.bcc("ne", "ep2_drop")
+    a.movs_i(0, 2); a.movs_i(1, 0)
+    a.bl(0x00BAF8)
+    a.cmp_i(0, 0)
+    a.bcc("eq", "ep2_ready")
+    a.subs_i3(5, 5, 1)
+    a.bcc("ne", "ep2_inner")
+    # Yield 10 ms so Animate Driver & USB Driver keep running smoothly
+    a.movs_i(0, 1)
+    a.bl(0x008EFC)                  # vTaskDelay(1)
+    a.bl(0x00C9F8)
+    a.cmp_i(0, 6)
+    a.bcc("ne", "ep2_drop")
+    a.movs_i(0, 2); a.movs_i(1, 0)
+    a.bl(0x00BAF8)
+    a.cmp_i(0, 0)
+    a.bcc("eq", "ep2_ready")
+    a.subs_i3(4, 4, 1)
+    a.bcc("ne", "ep2_outer")
+    # Timed out -> mark ep2_timed_out = 1 and drop cleanly
+    a.movs_i(0, 1)
+    a.strb_i(0, 6, 0)
+    a.label("ep2_drop")
+    a.movs_i(0, 0)
+    a.pop([4, 5, 6], pc=True)
+    a.label("ep2_ready")
+    a.movs_i(0, 0)
+    a.strb_i(0, 6, 0)               # clear ep2_timed_out = 0
+    a.movs_i(0, 1)
+    a.pop([4, 5, 6], pc=True)
+
+    # ------------------------------------------------------------------
+    # 12. patch_usb_ep_wait_bounded(ep=r0) (Hooks 15, 16, 17 @ EP4/EP5)
+    #     Eliminates infinite spinlocks on EP4 (Media) & EP5 (Gamepad)
+    #     and adds the missing USB CONFIGURED/SUSPEND state check!
+    #     Returns r0 = 1 (ready) or r0 = 0 (skip cleanly).
+    # ------------------------------------------------------------------
+    a.label("patch_usb_ep_wait_bounded")
+    a.push([4, 5, 6], lr=True)
+    a.mov_r(6, 0)                   # r6 = endpoint number (4 or 5)
+    a.bl(0x009476)                  # USB connected?
+    a.cmp_i(0, 0)
+    a.bcc("eq", "epb_drop")
+    a.bl(0x00C9F8)                  # USB state
+    a.cmp_i(0, 6)
+    a.bcc("eq", "epb_cfg_ok")
+    a.cmp_i(0, 3)                   # SUSPENDED? -> trigger remote wakeup (like EP1!)
+    a.bcc("ne", "epb_drop")
+    a.bl(0x00C9EC)
+    a.b("epb_drop")
+    a.label("epb_cfg_ok")
+    # Fast check
+    a.mov_r(0, 6); a.movs_i(1, 0)
+    a.bl(0x00BAF8)
+    a.cmp_i(0, 0)
+    a.bcc("eq", "epb_ready")
+    # Bounded wait up to 2 ticks (~20 ms)
+    a.movs_i(4, 2)
+    a.label("epb_outer")
+    a.movs_i(5, 64)
+    a.label("epb_inner")
+    a.bl(0x00C9F8)
+    a.cmp_i(0, 6)
+    a.bcc("ne", "epb_drop")
+    a.mov_r(0, 6); a.movs_i(1, 0)
+    a.bl(0x00BAF8)
+    a.cmp_i(0, 0)
+    a.bcc("eq", "epb_ready")
+    a.subs_i3(5, 5, 1)
+    a.bcc("ne", "epb_inner")
+    a.movs_i(0, 1)
+    a.bl(0x008EFC)                  # vTaskDelay(1)
+    a.bl(0x00C9F8)
+    a.cmp_i(0, 6)
+    a.bcc("ne", "epb_drop")
+    a.mov_r(0, 6); a.movs_i(1, 0)
+    a.bl(0x00BAF8)
+    a.cmp_i(0, 0)
+    a.bcc("eq", "epb_ready")
+    a.subs_i3(4, 4, 1)
+    a.bcc("ne", "epb_outer")
+    a.label("epb_drop")
+    a.movs_i(0, 0)
+    a.pop([4, 5, 6], pc=True)
+    a.label("epb_ready")
+    a.movs_i(0, 1)
+    a.pop([4, 5, 6], pc=True)
+
+    a.flush_pool()
+
+    # ------------------------------------------------------------------
+    # 13. patch_fn2_batt_toggle(level=r0) (Hook 21 @ 0x00A8B8)
+    #     Fixes FN2+8 Battery Display in wired mode:
+    #     - Updates battery level cleanly in LED_STATUS[+0x18] (clamped <=100)
+    #     - Toggles battery display ON (5s timer) / IMMEDIATE OFF via 0x00BDA6(1)
+    #     - Does NOT spam bogus 0x20/0x15 brightness packet to USB EP2!
+    #     - On toggle OFF, clears fb & resets overlay/tick for instant 0-frame repaint!
+    # ------------------------------------------------------------------
+    a.label("patch_fn2_batt_toggle")
+    a.push([4], lr=True)
+    a.uxtb(0, 0)
+    a.cmp_i(0, 100)
+    a.bcc("ls", "batt_lv_ok")
+    a.movs_i(0, 100)
+    a.label("batt_lv_ok")
+    a.ldr_lit(4, 0x20002734)        # LED_STATUS struct
+    a.strb_i(0, 4, 0x18)            # battery_level = clamped level
+    a.movs_i(0, 1)
+    a.bl(0x00BDA6)                  # toggle [0x20002734 + 0x14] (0->1 w/ 250 ticks, or 1->0)
+    a.ldrb_i(0, 4, 0x14)
+    a.cmp_i(0, 0)
+    a.bcc("ne", "batt_tog_done")
+    # Just toggled OFF -> clear stale battery bars & trigger immediate RGB repaint!
+    a.bl("patch_clear_after_overlay")
+    a.label("batt_tog_done")
+    a.pop([4], pc=True)
+
+    # Hook 21b (@ 0x00E4F2): auto-expire of battery display after 5s
+    a.label("patch_batt_auto_off")
+    a.push([4], lr=True)
+    a.bl(0x00BDE8)                  # original: clear battery_active = 0
+    a.bl("patch_clear_after_overlay")
+    a.pop([4], pc=True)
+
+    a.label("patch_clear_after_overlay")
+    a.push([4], lr=True)
+    a.movs_i(0, 0)
+    a.ldr_lit(1, 0x20001430)        # LAYER_IND_STATE.valid = 0
+    a.strb_i(0, 1, 0)
+    a.ldr_lit(1, 0x20001318)        # RGB_STATE.tick = 0 (so next frame is tick=1 -> immediate render!)
+    a.str_i(0, 1, 0)
+    a.ldr_lit(0, 0x20000478)        # ctx
+    a.bl(0x00FFA0)                  # led_clear_fb(ctx)
+    a.pop([4], pc=True)
+
+    # ------------------------------------------------------------------
+    # 14. patch_efc5_zero_pkt (Hook 22 @ 0x00F032 inside 0x00EFC5)
+    #     Fixes stock 3.08 uninitialized stack Liana packet struct in 0x00EFC5!
+    #     Input: r5 = pkt_ptr (sp + 4, 28 B). Preserves r4, r5, r6.
+    # ------------------------------------------------------------------
+    a.label("patch_efc5_zero_pkt")
+    a.push([4], lr=True)
+    a.mov_r(0, r5 := 5)
+    a.movs_i(1, 28)
+    a.movs_i(2, 0)
+    a.bl(0x00642C)                  # firmware memset(r5, 28, 0)
+    a.movs_i(0, 0x12)
+    a.strb_i(0, 5, 1)               # [r5 + 1] = 0x12 (Liana v1.2)
+    a.pop([4], pc=True)
+
+    # ------------------------------------------------------------------
+    # 15. patch_spi0_wait_then_cs_low(pin=r0, val=r1) (Hook 23 @ 0x01229A)
+    #     Eliminates SPI0 PDMA CH1 vs 0x01228E brightness command bus race!
+    #     Waits (bounded <=30 ms) until SPI0->CR0.TXDMAE==0 AND SPI0->SR.BUSY==0
+    #     before pulling CS 0x31 LOW. Preserves r4..r7!
+    # ------------------------------------------------------------------
+    a.label("patch_spi0_wait_then_cs_low")
+    a.push([4, 5, 6], lr=True)
+    a.mov_r(4, 0)                   # save pin (0x31)
+    a.mov_r(5, 1)                   # save val (0)
+    a.movs_i(6, 3)                  # up to 3 ticks (~30 ms)
+    a.label("spi0_outer")
+    a.movs_i(3, 64)
+    a.label("spi0_inner")
+    a.ldr_lit(0, 0x40004000)        # SPI0_BASE
+    a.ldr_i(1, 0, 0x00)             # SPI0->CR0
+    a.movs_i(2, 0x02)               # TXDMAE bit 1
+    a.tst(1, 2)
+    a.bcc("ne", "spi0_busy")
+    a.ldr_i(1, 0, 0x14)             # SPI0->SR
+    a.movs_i(2, 0x80)
+    a.lsls_i(2, 2, 1)               # 0x100 = SPI_FLAG_BUSY
+    a.tst(1, 2)
+    a.bcc("eq", "spi0_idle")
+    a.label("spi0_busy")
+    a.subs_i3(3, 3, 1)
+    a.bcc("ne", "spi0_inner")
+    a.movs_i(0, 1)
+    a.bl(0x008EFC)                  # vTaskDelay(1) -> lets PDMA CH1 complete cleanly
+    a.subs_i3(6, 6, 1)
+    a.bcc("ne", "spi0_outer")
+    a.label("spi0_idle")
+    a.mov_r(0, 4)
+    a.mov_r(1, 5)
+    a.bl(0x0058B8)                  # GPIO_Write(0x31, 0) -> CS LOW safely!
+    a.pop([4, 5, 6], pc=True)
+
+    a.flush_pool()
     emit_rgb_effects(a)
     return a.assemble()
 
@@ -719,10 +975,12 @@ def main():
     h6 = struct.pack("<H", 0xB502) + encode_bl(0x00667E, labels["patch_mark_key_pressed"]) + struct.pack("<H", 0xBD02)
     verify_and_patch(buf, 0x00667C, "02b4 8649 8200 1018", h6, "mark_key_pressed (Site A) -> PRESSED_MASK_NEW")
 
-    # Hook 7: 0x00663C release held keys on layer 1..10 (Site B inside handle_key_event)
+    # Hook 7: 0x00663A..0x006643 release held keys on layer 1..10 (Site B inside handle_key_event)
+    # 0x00663a: nop (always run Site B even on direct TG(La)->TG(Lb) transitions!)
     # 0x00663c: ldr r0, [sp, #0x4] (0x9801)
     # 0x00663e: bl patch_release_held_layers_1_to_10 (4 B)
     # 0x006642: b 0x00667a (2 B)
+    verify_and_patch(buf, 0x00663A, "1ed1", struct.pack("<H", 0xBF00), "Site B: always run on key-up (TG->TG safe)")
     h7 = struct.pack("<H", 0x9801) + encode_bl(0x00663E, labels["patch_release_held_layers_1_to_10"]) + encode_b(0x006642, 0x00667A)
     verify_and_patch(buf, 0x00663C, "0126 3400 19e0 a000", h7, "release held layers (Site B) -> 1..10")
 
@@ -816,6 +1074,112 @@ def main():
         "fff7dffe",
         h13,
         "led_frame_tick -> global Row-0 11-layer indicator (Esc=L0, 1..9=L1..L9, 0=L10)",
+    )
+
+    # Hook 14: 0x00944C usb_ep2_tx -> bounded self-healing wait (eliminates Linux wired-mode deadlock!)
+    h14 = (
+        encode_bl(0x00944C, labels["patch_usb_ep2_wait"])
+        + struct.pack("<H", 0x2800)
+        + encode_bcc("eq", 0x009452, 0x009462)
+        + struct.pack("<HH", 0xBF00, 0xBF00)
+    )
+    verify_and_patch(
+        buf,
+        0x00944C,
+        "0021 0220 02f052fb 0028 f9d1",
+        h14,
+        "usb_ep2_tx -> bounded self-healing EP2 wait (fixes Linux wired freeze!)",
+    )
+
+    # Hook 15: 0x0092C4 usb_ep4_tx #1 -> bounded wait + USB configured check
+    h15 = (
+        struct.pack("<H", 0x2004)
+        + encode_bl(0x0092C6, labels["patch_usb_ep_wait_bounded"])
+        + struct.pack("<H", 0x2800)
+        + encode_bcc("eq", 0x0092CC, 0x0092DA)
+        + struct.pack("<H", 0xBF00)
+    )
+    verify_and_patch(buf, 0x0092C4, "0021 0420 02f016fc 0028 f9d1", h15, "usb_ep4_tx #1 -> bounded wait + USB state guard")
+
+    # Hook 16: 0x009332 usb_ep4_tx #2 -> bounded wait + USB configured check
+    h16 = (
+        struct.pack("<H", 0x2004)
+        + encode_bl(0x009334, labels["patch_usb_ep_wait_bounded"])
+        + struct.pack("<H", 0x2800)
+        + encode_bcc("eq", 0x00933A, 0x009348)
+        + struct.pack("<H", 0xBF00)
+    )
+    verify_and_patch(buf, 0x009332, "0021 0420 02f0dffb 0028 f9d1", h16, "usb_ep4_tx #2 -> bounded wait + USB state guard")
+
+    # Hook 17: 0x00939A usb_ep5_tx -> bounded wait + USB configured check
+    h17 = (
+        struct.pack("<H", 0x2005)
+        + encode_bl(0x00939C, labels["patch_usb_ep_wait_bounded"])
+        + struct.pack("<H", 0x2800)
+        + encode_bcc("eq", 0x0093A2, 0x0093B0)
+        + struct.pack("<H", 0xBF00)
+    )
+    verify_and_patch(buf, 0x00939A, "0021 0520 02f0abfb 0028 f9d1", h17, "usb_ep5_tx -> bounded wait + USB state guard")
+
+    # Hook 18: Expand Thread Keyboard Driver stack 256 B -> 448 B @ 0x20002A20
+    verify_and_patch(buf, 0x007C9C, "2000 3030", encode_bl(0x007C9C, labels["patch_get_kbd_stack"]), "Thread Keyboard Driver stack -> 0x20002A20")
+    verify_and_patch(buf, 0x007CA8, "4022", struct.pack("<H", 0x2270), "Thread Keyboard Driver stack size -> 448 B (0x70 words)")
+
+    # Hook 19: Expand Thread Protocl stack 256 B -> 448 B @ 0x20002BE0
+    verify_and_patch(buf, 0x00C07C, "8b20 8000 2018", encode_bl(0x00C07C, labels["patch_get_proto_stack"]) + struct.pack("<H", 0xBF00), "Thread Protocl stack -> 0x20002BE0")
+    verify_and_patch(buf, 0x00C08A, "4022", struct.pack("<H", 0x2270), "Thread Protocl stack size -> 448 B (0x70 words)")
+
+    # Hook 20: Expand Thread Animiate Driver stack 288 B -> 384 B @ 0x20002F40
+    verify_and_patch(buf, 0x01353E, "ce20 8000 2018", encode_bl(0x01353E, labels["patch_get_anim_stack"]) + struct.pack("<H", 0xBF00), "Thread Animiate Driver stack -> 0x20002F40")
+    verify_and_patch(buf, 0x01354C, "4822", struct.pack("<H", 0x2260), "Thread Animiate Driver stack size -> 384 B (0x60 words)")
+
+    # Hook 24: Expand Thread Tap Driver stack 256 B -> 416 B @ 0x20002DA0 (stock worst-case 364 B!)
+    verify_and_patch(buf, 0x008994, "9620 8000 2018", encode_bl(0x008994, labels["patch_get_tap_stack"]) + struct.pack("<H", 0xBF00), "Thread Tap Driver stack -> 0x20002DA0")
+    verify_and_patch(buf, 0x0089A2, "4022", struct.pack("<H", 0x2268), "Thread Tap Driver stack size -> 416 B (0x68 words)")
+
+    # Hook 25: Expand Thread Misc stack 256 B -> 320 B @ 0x200030C0 (stock had 0 B margin above 0x20000000!)
+    verify_and_patch(buf, 0x009940, "2000 1030", encode_bl(0x009940, labels["patch_get_misc_stack"]), "Thread Misc stack -> 0x200030C0")
+    verify_and_patch(buf, 0x00994C, "4022", struct.pack("<H", 0x2250), "Thread Misc stack size -> 320 B (0x50 words)")
+
+    # Hook 21a: 0x00A8B8 FN2+8 Battery toggle -> clean toggle ON/OFF without bogus EP2 spam + instant fb clear on OFF
+    h21a = (
+        struct.pack("<H", 0x0020)
+        + encode_bl(0x00A8BA, labels["patch_fn2_batt_toggle"])
+        + struct.pack("<HHHH", 0xBF00, 0xBF00, 0xBF00, 0xBF00)
+    )
+    verify_and_patch(
+        buf,
+        0x00A8B8,
+        "0120 01f074fa 2000 c0b2 01f07efa",
+        h21a,
+        "FN2+8 battery display -> clean toggle ON/OFF + instant clear + zero EP2 spam",
+    )
+
+    # Hook 21b: 0x00E4F2 Battery display auto-expire -> clear fb & trigger immediate RGB repaint
+    verify_and_patch(
+        buf,
+        0x00E4F2,
+        "fdf779fc",
+        encode_bl(0x00E4F2, labels["patch_batt_auto_off"]),
+        "battery display auto-expire -> clean fb clear + instant RGB repaint",
+    )
+
+    # Hook 22: 0x00F032 inside 0x00EFC5 -> zero-initialize stack Liana packet struct
+    verify_and_patch(
+        buf,
+        0x00F032,
+        "1220 6870",
+        encode_bl(0x00F032, labels["patch_efc5_zero_pkt"]),
+        "0x00EFC5 -> zero-initialize 28-B stack Liana packet struct",
+    )
+
+    # Hook 23: 0x01229A inside 0x01228E -> wait for SPI0 PDMA CH1 + BUSY idle before pulling CS 0x31 LOW
+    verify_and_patch(
+        buf,
+        0x01229A,
+        "f3f70dfb",
+        encode_bl(0x01229A, labels["patch_spi0_wait_then_cs_low"]),
+        "0x01228E LED SPI0 cmd -> wait for PDMA CH1 & SPI0 idle before CS LOW",
     )
 
     with open(OUT_BIN, "wb") as f:
