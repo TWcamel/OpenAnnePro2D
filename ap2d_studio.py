@@ -7,7 +7,7 @@ Zero third-party dependencies (pure Python 3 standard library).
 
 Features:
 - Vial-style visual 61-key ANSI Web Configurator (`python3 ap2d_studio.py gui`):
-  * BLE RGB-on idle timeout (10..3600 seconds, v6 firmware).
+  * BLE RGB-on idle timeout (10..3600 seconds, firmware v6 or later).
   * 11-Layer Keymap Editor (TOP, FN1..FN9, TAP) with MO & TG support.
   * Creative RGB Effects Studio with an interactive 61-key preview,
     1-click Live Preview on physical keyboard (cmd 0x20/0x03), and 1-click
@@ -47,8 +47,10 @@ PID = 0xA298
 NUM_LAYERS = 11
 NUM_KEYS = 61
 BLE_SLEEP_MIN_S, BLE_SLEEP_DEFAULT_S, BLE_SLEEP_MAX_S = 10, 60, 3600
-BLE_SLEEP_PROBE = b"AP2D"
-BLE_SLEEP_V6_REPLY = BLE_SLEEP_PROBE + b"\x06"
+# Appended to the BLE timeout read, in order of preference, with the length of
+# the reply. AP2V returns the major and minor version, AP2D only the major.
+MOD_TAG = b"AP2D"
+MOD_PROBES = ((b"AP2V", 8), (MOD_TAG, 7))
 FLASH_START_ADDR = 0x00004000
 MAX_FW_SIZE = 0x20000 - FLASH_START_ADDR  # 112 KB max inside 128 KB HT32F52352 Flash
 
@@ -488,7 +490,7 @@ class AnnePro2DDevice:
     def __init__(self, dev_path, version=0x12):
         self.dev_path = dev_path
         self.version = version
-        self.ble_sleep_v6 = None
+        self.mod_version = None  # "v6.1", "v6", or None for stock and v5
         self.sync_id = 1
         self.fd = os.open(dev_path, os.O_RDWR | os.O_NONBLOCK)
 
@@ -644,12 +646,16 @@ class AnnePro2DDevice:
 
     # Slot 3, cfg[11:13]. The stock protocol carries seconds, never RTOS ticks.
     def _read_ble_sleep_slot(self):
-        # Stock and v5 ignore the query payload. v6 identifies itself
-        # without changing the normal 3.08 firmware version or legacy GET.
-        data, _ = self.transact(0x81, 0x0F, BLE_SLEEP_PROBE, timeout=1.5)
-        if len(data) != 2 and data[2:] != BLE_SLEEP_V6_REPLY:
-            raise IOError(f"Invalid BLE sleep reply: {data.hex()}")
-        self.ble_sleep_v6 = len(data) > 2
+        # Every build reports 3.08. Stock and v5 ignore the query payload and
+        # v6 ignores AP2V, so an unknown probe returns just the two seconds bytes.
+        self.mod_version = None
+        for probe, size in MOD_PROBES:
+            data, _ = self.transact(0x81, 0x0F, probe, timeout=1.5)
+            if len(data) == size and data[2:6] == MOD_TAG:
+                self.mod_version = "v" + ".".join(map(str, data[6:]))
+                break
+            if len(data) != 2:
+                raise IOError(f"Invalid BLE sleep reply: {data.hex()}")
         return struct.unpack_from("<H", data)[0]
 
     def read_ble_sleep_secs(self):
@@ -1065,7 +1071,7 @@ input[type=text]{background:var(--bg);color:var(--text);border:1px solid var(--b
         </div>
         <div class="toolbar">
           <span id="radarLayerCtrl" style="display:inline-flex;align-items:center;gap:6px;font-size:12px;background:var(--card);border:1px solid var(--border);border-radius:8px;padding:4px 8px">
-            📍 Active Layer HUD: <select id="simLayerSel" onchange="simActiveLayer=Number(this.value)" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:3px 6px"></select>
+            📍 Active Layer HUD: <select id="simLayerSel" onchange="simActiveLayer=Number(this.value); updateSimTimer()" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:3px 6px"></select>
           </span>
           <button onclick="hwLightCmd('toggle')">💡 On/Off</button>
           <button onclick="hwLightCmd('bri_down')">🔅 Bri-</button>
@@ -1086,7 +1092,7 @@ input[type=text]{background:var(--bg);color:var(--text);border:1px solid var(--b
                aria-describedby="bleSleepHint" oninput="syncBleSleepPreset()"/> 秒
         <button class="primary" id="bleSleepApply" disabled>套用</button>
         <output id="bleSleepStatus" aria-live="polite"></output>
-        <small id="bleSleepHint">10 ～ 3600 秒。需 v6 韌體，拔除 USB 後生效。閒置時熄燈並進入 DeepSleep1，按鍵喚醒。</small>
+        <small id="bleSleepHint">10 ～ 3600 秒。需 v6 以上韌體，拔除 USB 後生效。閒置時熄燈並進入 DeepSleep1，按鍵喚醒。</small>
       </form>
     </div>
 
@@ -1102,7 +1108,7 @@ input[type=text]{background:var(--bg);color:var(--text);border:1px solid var(--b
           IAP Bootloader (<code>0x0000–0x3DFF</code>) 絕不更動，按住 <b>Esc</b> 重插 USB 隨時可還原原廠 3.08。
         </div>
         <div style="display:flex;flex-direction:column;gap:8px">
-          <button class="primary" onclick="flashFw('patched')">⚡ Flash v6 · 11-Layer + Creative RGB Firmware</button>
+          <button class="primary" onclick="flashFw('patched')">⚡ Flash v6.1 · 11-Layer + Creative RGB Firmware</button>
           <button class="danger" onclick="flashFw('stock')">🛡️ Restore Official Stock 3.08 Firmware</button>
         </div>
         <div id="logBoxRgb" class="log">Ready. Click any key in the simulator above to see reactive lighting!</div>
@@ -1471,7 +1477,7 @@ function renderFxCards(){
     const tag=fx.custom?`<span class="tag new">NEW #${fx.id} • 取代 ${fx.replaces}</span>`:`<span class="tag stock">STOCK #${fx.id}</span>`;
     d.innerHTML=`<div>${tag}</div><div style="font-weight:700;font-size:14px">${fx.zh} <span style="color:var(--muted);font-size:12px">(${fx.name})</span></div><div style="font-size:12px;color:var(--muted);line-height:1.4">${fx.desc}</div>`;
     d.onclick=()=>{
-      curFxIdx=idx; resetSim();
+      curFxIdx=idx; resetSim(); updateSimTimer();
       document.getElementById('rgbTitle').textContent=`${fx.zh} (${fx.name})`;
       renderFxCards();
     };
@@ -1521,6 +1527,7 @@ async function init(){
   renderTabs(); renderKeyboard(); renderCatalog();
   populateMacroKeySelect();
   document.addEventListener('visibilitychange', updateSimTimer);
+  document.addEventListener('keydown', onSimKeyDown);
   updateSimTimer();
   await refreshStatus();
 }
@@ -1528,9 +1535,18 @@ async function init(){
 let simTimer;
 function updateSimTimer(){
   clearInterval(simTimer);
-  if (!document.hidden && document.getElementById('viewRgb').style.display !== 'none'){
-    simTimer = setInterval(stepSim, 42);
-  }
+  if (document.hidden || document.getElementById('viewRgb').style.display === 'none') return;
+  // A static effect only changes with the effect or the layer. Draw it once.
+  if (curFx().id === 1) stepSim();
+  else simTimer = setInterval(stepSim, 42);
+}
+
+// Typing drives the preview too. Keys are matched by their factory position.
+function onSimKeyDown(ev){
+  if (ev.repeat || document.getElementById('viewRgb').style.display === 'none') return;
+  if (ev.target.closest('input, select, textarea')) return;
+  const key = META.factory['0'].indexOf(DOM_CODE_TO_HID[ev.code]);
+  if (key >= 0) triggerSimKey(...META.key_matrix_pos[key]);
 }
 
 const sleepInput = document.getElementById('bleSleepSecs');
@@ -1573,7 +1589,7 @@ async function loadSettings(){
 }
 
 function sleepConfirmation(d){
-  return d.ble_sleep_v6 ? 'v6 已確認 ' + d.ble_sleep_secs + ' 秒'
+  return d.mod_version ? d.mod_version + ' 已確認 ' + d.ble_sleep_secs + ' 秒'
     : '讀回 ' + d.ble_sleep_secs + ' 秒，未偵測到 v6，請升級韌體以修正計時';
 }
 
@@ -1735,7 +1751,7 @@ function importJson(ev){
 }
 
 async function flashFw(target){
-  const label = target === 'stock' ? 'OFFICIAL STOCK 3.08' : 'OpenAnnePro2D v6 (3.08)';
+  const label = target === 'stock' ? 'OFFICIAL STOCK 3.08' : 'OpenAnnePro2D v6.1 (3.08)';
   if (!confirm(`Flash ${label} firmware to AnnePro 2D?\n\nConfirm wireless switch is OFF and USB is connected.`)) return;
   log(`Starting IAP flash (${label})...`);
   const res = await fetch('/api/flash', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target})});
@@ -2203,7 +2219,7 @@ def make_http_handler(patched_fw_path, stock_fw_path):
                                 except OSError as exc:
                                     settings[key + "_error"] = str(exc)
                             if "ble_sleep_secs" in settings:
-                                settings["ble_sleep_v6"] = dev.ble_sleep_v6
+                                settings["mod_version"] = dev.mod_version
                         return self._send_json(200, settings)
                     except Exception as e:
                         return self._send_json(500, {"error": str(e)})
@@ -2304,7 +2320,7 @@ def make_http_handler(patched_fw_path, stock_fw_path):
                                 out["tap_timeout_ms"] = dev.write_tap_timeout_ms(want_tap)
                             if want_sleep is not None:
                                 out["ble_sleep_secs"] = dev.write_ble_sleep_secs(want_sleep)
-                                out["ble_sleep_v6"] = dev.ble_sleep_v6
+                                out["mod_version"] = dev.mod_version
                         return self._send_json(200, out)
                     except Exception as e:
                         return self._send_json(500, {"error": str(e)})
@@ -2358,7 +2374,7 @@ def make_http_handler(patched_fw_path, stock_fw_path):
 # ==============================================================================
 
 def print_ble_sleep_status(dev, secs):
-    firmware = "v6 confirmed" if dev.ble_sleep_v6 else "v6 not detected, upgrade to fix timing"
+    firmware = f"{dev.mod_version} confirmed" if dev.mod_version else "v6 not detected, upgrade to fix timing"
     print(f"BLE RGB-on idle timeout: {secs} s ({firmware})")
 
 

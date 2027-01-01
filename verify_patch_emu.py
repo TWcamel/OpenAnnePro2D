@@ -933,8 +933,10 @@ def verify_sleep_slot():
             return result["payload"]
 
     assert transact(0x81) == original[11:13]
-    assert transact(0x81, studio.BLE_SLEEP_PROBE) == original[11:13] + studio.BLE_SLEEP_V6_REPLY
-    for probe in (b"A", b"AP2", b"AP2X", b"AP2D\x00"):
+    # Studio v6 accepts nothing but this exact AP2D reply.
+    assert transact(0x81, b"AP2D") == original[11:13] + b"AP2D\x06"
+    assert transact(0x81, b"AP2V") == original[11:13] + b"AP2D\x06\x01"
+    for probe in (b"A", b"AP2", b"AP2X", b"AP2D\x00", b"AP2V\x00"):
         assert transact(0x81, probe) == original[11:13]
     assert not events
     for data in (b"", b"\x1e", b"\x1e\0\0", b"\x09\0", b"\x11\x0e", b"\xff\xff"):
@@ -947,7 +949,7 @@ def verify_sleep_slot():
         assert events == [(0x20000148, 2)]
         assert emu.read32(0x2000146C) == secs * 100
         assert transact(0x81) == data
-        assert transact(0x81, studio.BLE_SLEEP_PROBE) == data + studio.BLE_SLEEP_V6_REPLY
+        assert transact(0x81, b"AP2V") == data + b"AP2D\x06\x01"
         # Misc consumes event 2 at 0x98BC. Run the real Flash writer.
         assert emu.call(0x009638) == 0
         events.clear()
@@ -1005,6 +1007,39 @@ def verify_host_indicators():
             assert emu.call(0x00AF66) == 0
 
 
+# Hooks 52 and 53 only replace these stock bytes. Putting them back gives
+# a reference for the exact same firmware with the original pixel code.
+RGB_FAST_PATHS = ((0x00FF5E, 6), (0x0105BE, 20))
+
+
+def without_rgb_fast_paths(patched, stock_fw):
+    image = bytearray(patched)
+    for addr, size in RGB_FAST_PATHS:
+        off = addr - FLASH_BASE
+        assert image[off:off + size] != stock_fw[off:off + size], f"No patch at 0x{addr:06x}"
+        image[off:off + size] = stock_fw[off:off + size]
+    return bytes(image)
+
+
+def setup_rgb_effect(image, effect, palette):
+    """Boot the LED driver and select an effect through Studio's HID preview."""
+    import ap2d_studio as studio
+    emu = ThumbM0Emu(image)
+    init_keil_data_and_bss(emu)
+    p = MockPeripherals(emu)
+    for init in (0x007742, 0x0134CC, 0x00E108):
+        emu.call(init)
+    for addr, value in ((0x20002734, 1), (0x20002735, 1), (0x2000275A, 80), (0x20002738, 100)):
+        emu.write8(addr, value)
+    frame, = studio.build_liana_frames(0x20, 0x03, payload=palette, prefix=bytes([0xFF, effect]))
+    emu.write_bytes(0x20002800, frame[:10])
+    emu.write32(0x20002818, 0x20002840)
+    emu.write_bytes(0x20002840, frame[10:])
+    emu.call(0x00AB78, (0x20002800,))
+    assert p.hid_replies[-1][2] == b"\0" and emu.read8(0x20000478 + 0xB6) == effect
+    return emu
+
+
 def verify_dma_mapping(stock_fw, labels):
     """Compare every wire byte against stock, including holes and aliasing."""
     original = ThumbM0Emu(stock_fw)
@@ -1045,6 +1080,42 @@ def verify_dma_mapping(stock_fw, labels):
     return costs
 
 
+def verify_rgb_fast_paths(stock_fw):
+    """Hooks 52 and 53 against the stock pixel code, register and byte exact."""
+    image = open(PATCHED_BIN, "rb").read()
+    ctx, fb = 0x20001000, 0x20001100
+    emus = [ThumbM0Emu(fw) for fw in (without_rgb_fast_paths(image, stock_fw), image)]
+
+    def compare(fn, args, width, height, buffer):
+        results, costs = [], []
+        for e in emus:
+            e.write_bytes(ctx, bytes([width, height, 0, 0]) + struct.pack("<I", buffer))
+            e.write_bytes(fb - 32, bytes(i * 7 & 0xFF for i in range(320)))
+            e.r[4:8] = 0x44444444, 0x55555555, 0x66666666, 0x77777777
+            before = e.insn_count
+            e.call(fn, (ctx, *args))
+            costs.append(e.insn_count - before)
+            results.append((e.read_bytes(fb - 32, 320), e.r[4:8], e.last_max_stack_used))
+        (old_ram, old_regs, old_stack), (new_ram, new_regs, new_stack) = results
+        assert old_ram == new_ram and old_regs == new_regs and new_stack <= old_stack, (hex(fn), args, width, height)
+        return costs
+
+    # The top byte of a color is whatever was on the caller's stack.
+    colors = [0, 0xFFFFFFFF, 0xDD000000, 0x332211, 0xFF8820] + [0xA5000000 | 1 << bit for bit in range(24)]
+    for color in colors:
+        fill = compare(0x00FF5C, (color,), 14, 5, fb)
+    for width, height, buffer in ((14, 5, fb + 1), (14, 5, fb + 2), (13, 5, fb), (5, 14, fb), (14, 4, fb),
+                                  (1, 1, fb), (0, 5, fb), (14, 0, fb)):
+        compare(0x00FF5C, (0x332211,), width, height, buffer)
+    for x in (*range(16), 255, 256, 0xFFFFFFFF):
+        for y in (*range(7), 255, 256, 0xFFFFFFFF):
+            for color in (0xDD332211, 0xFFFFFF, 0):
+                costs = compare(0x0105A4, (x, y, color), 14, 5, fb)
+                if x < 14 and y < 5:
+                    pixel = costs
+    return fill, pixel
+
+
 def run_all_tests():
     stock_fw = open(STOCK_BIN, "rb").read()
     factory_5layers = stock_fw[0x72B0 - FLASH_BASE:0x72B0 - FLASH_BASE + 610]
@@ -1063,7 +1134,7 @@ def run_all_tests():
     for L in range(5, 11):
         layer_data = emu.read_bytes(KEYMAP_RAM_NEW + L * 122, 122)
         assert layer_data == struct.pack("<61H", *([0xF000] * 61)), f"Layer {L} not 0xF000"
-    print("[PASS 01/62] Blank SPI Flash boot -> relocated keymap_ram + 5 factory + 6 transparent layers")
+    print("[PASS 01/63] Blank SPI Flash boot -> relocated keymap_ram + 5 factory + 6 transparent layers")
     passed += 1
 
     # ------------------------------------------------------------------
@@ -1084,7 +1155,7 @@ def run_all_tests():
     for L in range(5, 11):
         got = emu.read_bytes(KEYMAP_RAM_NEW + L * 122, 122)
         assert got == struct.pack("<61H", *([0xF000] * 61)), f"New layer {L} not 0xF000 on upgrade"
-    print("[PASS 02/62] Seamless stock 3.08 upgrade -> custom Layers 0..4 preserved, Layers 5..10 initialized")
+    print("[PASS 02/63] Seamless stock 3.08 upgrade -> custom Layers 0..4 preserved, Layers 5..10 initialized")
     passed += 1
 
     # ------------------------------------------------------------------
@@ -1134,7 +1205,7 @@ def run_all_tests():
     emu2.call(0x007742)
     for L in range(11):
         assert emu2.read_bytes(KEYMAP_RAM_NEW + L * 122, 122) == all_layers[L], f"Reboot lost layer {L}"
-    print("[PASS 03/62] Multi-frame HID WRITE (0..10) + SPI Flash Sector 2 persistence + cold reboot reload")
+    print("[PASS 03/63] Multi-frame HID WRITE (0..10) + SPI Flash Sector 2 persistence + cold reboot reload")
     passed += 1
 
     # ------------------------------------------------------------------
@@ -1146,7 +1217,7 @@ def run_all_tests():
         emu2.call(0x007EA8, (pkt_addr,))
         assert len(p2.hid_replies) == 1
         assert p2.hid_replies[0][2] == all_layers[L], f"HID READ mismatch on layer {L}"
-    print("[PASS 04/62] HID READ (0x90/0x01) returns exact 122 bytes for all 11 layers (0..10)")
+    print("[PASS 04/63] HID READ (0x90/0x01) returns exact 122 bytes for all 11 layers (0..10)")
     passed += 1
 
     # ------------------------------------------------------------------
@@ -1167,7 +1238,7 @@ def run_all_tests():
     before_oob = bytes(emu.sram[0x3F50:0x3FFF])
     emu.call(0x007884, (11, 2, 1, 0xF099))
     assert bytes(emu.sram[0x3F50:0x3FFF]) == before_oob
-    print("[PASS 05/62] set_keycode / get_keycode across Layers 0..10 + transparent fallback + L=11 guard")
+    print("[PASS 05/63] set_keycode / get_keycode across Layers 0..10 + transparent fallback + L=11 guard")
     passed += 1
 
     # ------------------------------------------------------------------
@@ -1193,7 +1264,7 @@ def run_all_tests():
     assert (get_key_flags(0, 2) & 0x08) != 0, "BT2 on Layer 10 not flagged bit 0x08!"
     assert (get_key_flags(4, 10) & 0x02) != 0, "TAP on Layer 3 not flagged bit 0x02!"
     assert (get_key_flags(1, 3) & 0x01) == 0, "TG(FN7) wrongly flagged as FN bit 0x01!"
-    print("[PASS 06/62] scan_special_keys scans Layers 0..2, 4..10 for FN/BT + Layer 3 for TAP")
+    print("[PASS 06/63] scan_special_keys scans Layers 0..2, 4..10 for FN/BT + Layer 3 for TAP")
     passed += 1
 
     # ------------------------------------------------------------------
@@ -1211,7 +1282,7 @@ def run_all_tests():
     # Out-of-range 0xA0CB (Layer 11) must be ignored!
     emu.call(0x0080F0, (0xA0CB, (1 << 16) | 0x040D))
     assert emu.read8(0x200026FA) == 0, "Out-of-range 0xA0CB wrongly changed active_layer!"
-    print("[PASS 07/62] dispatch_special_key MO(FN1..FN9 = 0xA0C1..0xA0CA) + 0xA0CB guard verified")
+    print("[PASS 07/63] dispatch_special_key MO(FN1..FN9 = 0xA0C1..0xA0CA) + 0xA0CB guard verified")
     passed += 1
 
     # ------------------------------------------------------------------
@@ -1246,7 +1317,7 @@ def run_all_tests():
     # Release 0xA002 does NOT double-toggle
     emu.call(0x0080F0, (0xA002, (0 << 16) | 0x0108))
     assert p.gamepad_toggles == 1
-    print("[PASS 08/62] dispatch_special_key TG(0..10) toggle on/off + TAP skip + 0xA002 Gamepad preserved")
+    print("[PASS 08/63] dispatch_special_key TG(0..10) toggle on/off + TAP skip + 0xA002 Gamepad preserved")
     passed += 1
 
     # ------------------------------------------------------------------
@@ -1276,7 +1347,7 @@ def run_all_tests():
     released_kcs = [kc for kc, _ in p.key_up_events]
     assert 0xF045 in released_kcs, f"STUCK KEY! Layer 10 keycode 0xF045 not released: {p.key_up_events}"
     assert emu.read16(PRESSED_MASK_NEW + 10 * 10 + 2 * 2) == 0, "Pressed bit not cleared!"
-    print("[PASS 09/62] Anti-stuck-key Site A + Site B (Layer 10 press -> FN9 release -> clean key_up)")
+    print("[PASS 09/63] Anti-stuck-key Site A + Site B (Layer 10 press -> FN9 release -> clean key_up)")
     passed += 1
 
     # ------------------------------------------------------------------
@@ -1301,7 +1372,7 @@ def run_all_tests():
     released_kcs = [kc for kc, _ in p.key_up_events]
     assert 0xF04A in released_kcs, f"Site C failed to release Layer 7 key 0xF04A: {p.key_up_events}"
     assert emu.read16(PRESSED_MASK_NEW + 7 * 10 + 1 * 2) == 0, "Site C failed to clear bitmask!"
-    print("[PASS 10/62] Anti-stuck-key Site C (0x006942) releases held Layer 7 key cleanly")
+    print("[PASS 10/63] Anti-stuck-key Site C (0x006942) releases held Layer 7 key cleanly")
     passed += 1
 
     # ------------------------------------------------------------------
@@ -1332,7 +1403,7 @@ def run_all_tests():
     emu.write8(0x20002894, 0); p.macro_starts.clear()
     ret11 = emu.call(0x007A6A, (11, 2, 3))
     assert ret11 == 0 and p.macro_starts == [], f"Layer 11 macro was NOT blocked!"
-    print("[PASS 11/62] 11-Layer Macro lookup (0x007A6A): L0..6 @ 0x20100, L7..10 @ 0x20C00 (0x20800 safe), L11 blocked")
+    print("[PASS 11/63] 11-Layer Macro lookup (0x007A6A): L0..6 @ 0x20100, L7..10 @ 0x20C00 (0x20800 safe), L11 blocked")
     passed += 1
 
     # ------------------------------------------------------------------
@@ -1345,7 +1416,7 @@ def run_all_tests():
     # Verify ZERO unintended bytes changed inside stock code region 0x4000..0x13A73
     diffs = [i for i in range(len(stock_fw)) if patched_fw[i] != stock_fw[i]]
     assert len(diffs) <= 600, f"Unexpectedly many modified bytes in stock region: {len(diffs)}"
-    print(f"[PASS 12/62] Strict memory & binary audit: IAP magic intact, only {len(diffs)} patched bytes in stock region, cave @ 0x014000")
+    print(f"[PASS 12/63] Strict memory & binary audit: IAP magic intact, only {len(diffs)} patched bytes in stock region, cave @ 0x014000")
     passed += 1
 
     # ------------------------------------------------------------------
@@ -1365,7 +1436,7 @@ def run_all_tests():
     # Press again (Layer 9 falls through 0xF000 to Layer 0's 0xA0D9!) -> toggles OFF back to Layer 0!
     emu.call(0x0065A4, ((1 << 16) | (1 << 8) | 3,))
     assert emu.read8(0x200026FA) == 0, f"Unmocked TG(9) 2nd press failed to return to 0: {emu.read8(0x200026FA)}"
-    print("[PASS 13/62] Unmocked handle_key_event -> process_key_down/up -> 0x80F0 -> TG(FN8) toggle lifecycle")
+    print("[PASS 13/63] Unmocked handle_key_event -> process_key_down/up -> 0x80F0 -> TG(FN8) toggle lifecycle")
     passed += 1
 
     # ------------------------------------------------------------------
@@ -1428,7 +1499,7 @@ def run_all_tests():
         assert parsed["is_last"] == (idx == len(usb_tx_frames) - 1)
         reassembled.extend(parsed["payload"])
     assert bytes(reassembled) == raw10, "End-to-end wire round-trip mismatch on Layer 10!"
-    print("[PASS 14/62] End-to-End Wire Round-Trip: ap2d_studio.py 64-B Liana USB <-> REAL firmware 0x9F52/0x7EA8/0xA19E/0x9436")
+    print("[PASS 14/63] End-to-End Wire Round-Trip: ap2d_studio.py 64-B Liana USB <-> REAL firmware 0x9F52/0x7EA8/0xA19E/0x9436")
     passed += 1
 
     # ==================================================================
@@ -1503,7 +1574,7 @@ def run_all_tests():
         assert all(g[r][c] == rgb for r in range(5) for c in range(14) if not (r == 0 and c == 0)), (
             f"Static color {rgb} background broken!"
         )
-    print("[PASS 15/62] Static White (#FFFFFF), Amber (#FF8820) & Minimal Beacon (#000000) + smart contrast L0 indicator")
+    print("[PASS 15/63] Static White (#FFFFFF), Amber (#FF8820) & Minimal Beacon (#000000) + smart contrast L0 indicator")
     passed += 1
 
     # TEST 16: All 6 redundant factory solid primaries auto-upgrade to Effects 20, 22, 24, 25, 26, 27!
@@ -1525,7 +1596,7 @@ def run_all_tests():
         g = read_fb_grid(emu)
         unique_colors = {g[r][c] for r in range(5) for c in range(14)}
         assert len(unique_colors) >= 3, f"Upgraded {name} looks flat: {len(unique_colors)} colors"
-    print("[PASS 16/62] All 6 redundant factory solid colors auto-upgrade seamlessly to 6 creative effects")
+    print("[PASS 16/63] All 6 redundant factory solid colors auto-upgrade seamlessly to 6 creative effects")
     passed += 1
 
     # TESTS 17..21: Full 160-tick dynamic + key-reactive simulation for ALL 7 creative effects via Hook 13 + stack audit!
@@ -1592,11 +1663,11 @@ def run_all_tests():
         extra_rows.append((label, frms))
 
     assert max_stack_seen <= 128, f"Animate thread stack usage too high: {max_stack_seen} B (limit 288 B)"
-    print(f"[PASS 17/62] Matrix Rain (20) & Volcanic Fire (22): dynamic + key-reactive + global Layer HUD verified")
-    print(f"[PASS 18/62] Aurora Borealis (24) & Quantum Ripples (25): additive interference + global Layer HUD verified")
-    print(f"[PASS 19/62] Cyberpunk Plasma (26) & Thermal Heatmap (27): crosshair + WPM + global Layer HUD verified")
-    print(f"[PASS 20/62] 11-Layer Cyber Radar (8): live active_layer 0->1->4->10 color & HUD beacon verified")
-    print(f"[PASS 21/62] Animate thread stack audit (incl. Hook 13): peak={max_stack_seen} B (<< 288 B), zero SRAM bleed")
+    print(f"[PASS 17/63] Matrix Rain (20) & Volcanic Fire (22): dynamic + key-reactive + global Layer HUD verified")
+    print(f"[PASS 18/63] Aurora Borealis (24) & Quantum Ripples (25): additive interference + global Layer HUD verified")
+    print(f"[PASS 19/63] Cyberpunk Plasma (26) & Thermal Heatmap (27): crosshair + WPM + global Layer HUD verified")
+    print(f"[PASS 20/63] 11-Layer Cyber Radar (8): live active_layer 0->1->4->10 color & HUD beacon verified")
+    print(f"[PASS 21/63] Animate thread stack audit (incl. Hook 13): peak={max_stack_seen} B (<< 288 B), zero SRAM bleed")
     passed += 5
 
     # TEST 22: Render visual contact-sheet PNG directly from emulated 0x20000530 framebuffers!
@@ -1659,7 +1730,7 @@ def run_all_tests():
     png_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "docs", "rgb_effects_contact_sheet.png")
     os.makedirs(os.path.dirname(png_path), exist_ok=True)
     write_png(png_path, W, H, img)
-    print(f"[PASS 22/62] Rendered 9-row ARMv6-M emulated RGB + Global Layer HUD contact sheet -> {png_path} ({W}x{H})")
+    print(f"[PASS 22/63] Rendered 9-row ARMv6-M emulated RGB + Global Layer HUD contact sheet -> {png_path} ({W}x{H})")
     passed += 1
 
     # TEST 23: End-to-End USB HID downloadLight (0x20/0x02) + previewLight (0x20/0x03) + FN2+9 preset cycling!
@@ -1715,7 +1786,7 @@ def run_all_tests():
     emu.call(0x00AB78, (pkt_addr,))
     assert len(p.hid_replies) == 1 and p.hid_replies[0][2] == b"\x00"
     assert emu.read8(0x20000478 + 0xB6) == 8, "previewLight failed to switch live effect to type 8!"
-    print(f"[PASS 23/62] End-to-End downloadLight + previewLight + {len(expected_ids)}-preset FN2+9 cycle verified!")
+    print(f"[PASS 23/63] End-to-End downloadLight + previewLight + {len(expected_ids)}-preset FN2+9 cycle verified!")
     passed += 1
 
     # TEST 24: Exhaustive 11-Layer Sweep (L0 Esc .. L10 '0') on Minimal Dark, Static White, Matrix Rain, and Stock Effects!
@@ -1766,7 +1837,7 @@ def run_all_tests():
     emu.call(HOOK13_WRAPPER, (0x20000478,))
     g = read_fb_grid(emu)
     assert g[0][0] == (255, 255, 255), f"Out-of-range layer did not clamp to L0 Esc: {g[0][0]}"
-    print("[PASS 24/62] Exhaustive 11-layer sweep (Esc..0) on Dark, Static White, & Stock Trigger Pulse: ZERO ghosting!")
+    print("[PASS 24/63] Exhaustive 11-layer sweep (Esc..0) on Dark, Static White, & Stock Trigger Pulse: ZERO ghosting!")
     passed += 1
 
     # TEST 25: Skipped-tick instant layer switch (Matrix Rain tick 7 renders -> switch L2->L9 on skipped even tick 8!)
@@ -1786,7 +1857,7 @@ def run_all_tests():
     g8 = read_fb_grid(emu)
     assert g8[0][2] == saved_orig_l2, f"Skipped tick 8 failed to restore L2 pixel! got {g8[0][2]}, exp {saved_orig_l2}"
     assert g8[0][9] in ((255, 255, 255), EXPECTED_LAYER_CONTRAST[9]), f"Skipped tick 8 failed to light L9 immediately: {g8[0][9]}"
-    print("[PASS 25/62] Skipped-tick instant layer switch (L2 -> L9 on even tick 8): 0-frame latency & exact pixel restore!")
+    print("[PASS 25/63] Skipped-tick instant layer switch (L2 -> L9 on even tick 8): 0-frame latency & exact pixel restore!")
     passed += 1
 
     # TEST 26: Full led_frame_tick (0x00E488) RGB-OFF/System-Overlay coexistence + effect transition safety!
@@ -1815,7 +1886,7 @@ def run_all_tests():
             emu.call(0x00E488, (0x20000478,))
         g = read_fb_grid(emu)
         assert g[0][L] in ((255, 255, 255), EXPECTED_LAYER_CONTRAST[L]), f"Transition to fx={fx_t} L{L} failed: {g[0][L]}"
-    print("[PASS 26/62] Real led_frame_tick (0x00E488): RGB-OFF untouched, RGB-ON Hook 13 & effect transitions verified!")
+    print("[PASS 26/63] Real led_frame_tick (0x00E488): RGB-OFF untouched, RGB-ON Hook 13 & effect transitions verified!")
     passed += 1
 
     # ==================================================================
@@ -1886,7 +1957,7 @@ def run_all_tests():
     emu.call(0x0065A4, ((1 << 16) | (0 << 8) | 8,))
     emu.call(0x00E488, (0x20000478,))
     assert led_pwr[0] == 0 and emu.read8(st + 0x14) == 0, "FN2+8 while RGB OFF failed to turn LEDs back OFF!"
-    print("[PASS 27/62] Bug #1 Repro — FN2+8 wired mode (EP2 busy): toggle ON/OFF, 5s auto-expire & RGB-OFF wake verified!")
+    print("[PASS 27/63] Bug #1 Repro — FN2+8 wired mode (EP2 busy): toggle ON/OFF, 5s auto-expire & RGB-OFF wake verified!")
     passed += 1
 
     # TEST 28: Bug #2 Hardware Repro — USB EP2 Bounded Self-Healing Wait (FN2+=/+-/+0 double-packet storm + hidraw reconnect!)
@@ -1934,7 +2005,7 @@ def run_all_tests():
     emu.hooks[0x008EFC] = _drain_on_delay
     emu.call(0x009436, (0x20002800, 64))
     assert ep2_sent == [(2, 64)] and delays[0] == 1 and emu.read8(0x20001438) == 0
-    print("[PASS 28/62] Bug #2 Repro — USB EP2 bounded self-healing wait: 0-ms fast-drop + instant hidraw recovery!")
+    print("[PASS 28/63] Bug #2 Repro — USB EP2 bounded self-healing wait: 0-ms fast-drop + instant hidraw recovery!")
     passed += 1
 
     # TEST 29: EP4 (Media Keys) & EP5 (Gamepad) Deadlock + USB Suspend Wakeup Guards (Hooks 15, 16, 17)!
@@ -1963,7 +2034,7 @@ def run_all_tests():
     for fn in (0x0092A8, 0x009316, 0x00937E):
         emu.call(fn, (0x20002800,))
     assert writes == [(4, 9), (4, 9), (5, 13)], f"EP4/EP5 normal writes mismatch: {writes}"
-    print("[PASS 29/62] EP4 (Media) & EP5 (Gamepad) bounded wait + USB Suspend remote-wakeup guard verified!")
+    print("[PASS 29/63] EP4 (Media) & EP5 (Gamepad) bounded wait + USB Suspend remote-wakeup guard verified!")
     passed += 1
 
     # TEST 30: Expanded FreeRTOS Stacks for ALL 5 Vulnerable Tasks (Hooks 18, 19, 20, 24, 25)!
@@ -2021,7 +2092,7 @@ def run_all_tests():
     assert (0x20002A20 + 448 == 0x20002BE0 and 0x20002BE0 + 448 == 0x20002DA0 and
             0x20002DA0 + 416 == 0x20002F40 and 0x20002F40 + 384 == 0x200030C0 and
             0x200030C0 + 320 == 0x20003200 and 0x20003418 - 0x20003200 == 536)
-    print("[PASS 30/62] All 6 expanded RTOS stacks verified (Idle=256B, Kbd=448B, Proto=448B, Tap=416B, Anim=384B, Misc=320B, MSP=536B)!")
+    print("[PASS 30/63] All 6 expanded RTOS stacks verified (Idle=256B, Kbd=448B, Proto=448B, Tap=416B, Anim=384B, Misc=320B, MSP=536B)!")
     passed += 1
 
     # TEST 31: Hook 22 — 0x00EFC5 Stack Liana Packet Zero-Initialization (Zero Stack Garbage!)
@@ -2044,7 +2115,7 @@ def run_all_tests():
     assert pk[0] == 0 and pk[1] == 0x12 and pk[2] == 0x13 and pk[8] == 0x20 and pk[9] == 0x15
     assert struct.unpack_from("<I", pk, 0x10)[0] == 0, f"sent_offset [pkt+0x10] still uninitialized! {pk.hex()}"
     assert b"\xDD" not in pk, f"Uninitialized poison byte leaked into 0x00EFC5 Liana packet: {pk.hex()}"
-    print("[PASS 31/62] Hook 22 — 0x00EFC5 28-B stack Liana packet zero-initialized cleanly (zero 0xDD leak)!")
+    print("[PASS 31/63] Hook 22 — 0x00EFC5 28-B stack Liana packet zero-initialized cleanly (zero 0xDD leak)!")
     passed += 1
 
     # TEST 32: Hook 23 — SPI0 PDMA CH1 vs 0x01228E Brightness Concurrency Guard!
@@ -2073,7 +2144,7 @@ def run_all_tests():
     emu.hooks[0x008EFC] = _mock_delay_pdma
     emu.call(0x01228E, (0xA0, 0x01, 0x80))
     assert spi_waits[0] == 1 and cs_events == [(0x31, 0), (0x31, 1)], f"SPI0 guard failed: waits={spi_waits}, cs={cs_events}"
-    print("[PASS 32/62] Hook 23 — 0x01228E waits cleanly for SPI0 PDMA CH1 + BUSY idle before CS LOW!")
+    print("[PASS 32/63] Hook 23 — 0x01228E waits cleanly for SPI0 PDMA CH1 + BUSY idle before CS LOW!")
     passed += 1
 
     # TEST 33: Direct TG(FN4 = L5) -> TG(FN5 = L6) Anti-Stuck-Key (Without Returning to Layer 0!)
@@ -2097,7 +2168,7 @@ def run_all_tests():
     assert 0xF068 in up_kcs, f"Held Layer 5 key F13 was STUCK after direct TG(5)->TG(6)! up={up_kcs}"
     assert up_kcs.count(0xF069) == 1, f"Layer 6 key double-released! up={up_kcs}"
     assert emu.read16(PRESSED_MASK_NEW + 5 * 10 + 1 * 2) == 0, "Layer 5 bitmask not cleared!"
-    print("[PASS 33/62] Direct TG(L5)->TG(L6) anti-stuck-key: held L5 key released cleanly with zero double key-up!")
+    print("[PASS 33/63] Direct TG(L5)->TG(L6) anti-stuck-key: held L5 key released cleanly with zero double key-up!")
     passed += 1
 
     # ==================================================================
@@ -2125,7 +2196,7 @@ def run_all_tests():
             f"BLE SoC pkt corrupted by stack garbage: {p_ble.hex()}"
         )
         assert b"\xFF" not in p_led and b"\xFF" not in p_ble, "0xFF poison leaked into BLE 0x007DF4 packet!"
-    print("[PASS 34/62] Hook 26 — BLE FN2+1..4 (0x007DF4) pairing/host-switch zero-initialized (zero 0xA0/0xC0 corruption)!")
+    print("[PASS 34/63] Hook 26 — BLE FN2+1..4 (0x007DF4) pairing/host-switch zero-initialized (zero 0xA0/0xC0 corruption)!")
     passed += 1
 
     # TEST 35: Hooks 27a-27d — Event-Driven Zero-CPU BLE UART1 TX + PDMA CH3 Bit-0x08 + Length Overflow Guard!
@@ -2187,7 +2258,7 @@ def run_all_tests():
     emu.call(0x00CE82)
     assert uart_tx_out == [(1, 0x20001510, len(ble_pkt), ble_pkt)], f"Unmocked Thread Uart TX mismatch: {uart_tx_out}"
     assert emu.read8(0x2000150C) == 1 and emu.call(0x00DBEC, (rb_u,)) == 0
-    print(f"[PASS 35/62] Hooks 27a-27d — Event-driven BLE UART1 TX ({wait_insns} insns vs ~100k stock!) + unmocked loop + len<=240 guard verified!")
+    print(f"[PASS 35/63] Hooks 27a-27d — Event-driven BLE UART1 TX ({wait_insns} insns vs ~100k stock!) + unmocked loop + len<=240 guard verified!")
     passed += 1
 
     # TEST 36: Hooks 28a-28d — ISR-Safe Atomic Division-Free Ring Buffers + Off-by-One Capacity Fix!
@@ -2227,7 +2298,7 @@ def run_all_tests():
         assert emu.read_bytes(tmp + 64, got_n) == bytes(model[:got_n])
         del model[:got_n]
     assert div_calls[0] == 0, f"Ringbuf still called slow software division 0x0085E8 {div_calls[0]} times!"
-    print(f"[PASS 36/62] Hooks 28a-28d — PRIMASK-atomic, division-free ringbuf (pop={pop_insns} insns, 0 divs, cap-1 safe) verified!")
+    print(f"[PASS 36/63] Hooks 28a-28d — PRIMASK-atomic, division-free ringbuf (pop={pop_insns} insns, 0 divs, cap-1 safe) verified!")
     passed += 1
 
     # TEST 37: End-to-End BLE Wireless Mode Pipeline (Keyboard + Media #1/#2 + Gamepad + 11-Layer BLE Configurator!)
@@ -2262,7 +2333,7 @@ def run_all_tests():
     ble_cfg_bytes = emu.call(0x00DBEC, (rb,))
     assert ble_cfg_bytes >= 180 and emu.read8(0x20002800) == 0x7B and emu.read8(0x20002802) == 0x23
     assert usb_calls[0] == 0, "BLE mode unexpectedly wrote to USB!"
-    print(f"[PASS 37/62] End-to-End BLE 5.0 Wireless Mode: Keyboard+Media+Gamepad ({ble_queued}B) + 11-Layer BLE READ ({ble_cfg_bytes}B) verified!")
+    print(f"[PASS 37/63] End-to-End BLE 5.0 Wireless Mode: Keyboard+Media+Gamepad ({ble_queued}B) + 11-Layer BLE READ ({ble_cfg_bytes}B) verified!")
     passed += 1
 
     # TEST 38: Hook 29 — Universal ALL-5-Overlays Clean Exit (BLE Pairing Blink +0x20, CapsLock +0x08, Gamepad +0x1C, RGB-OFF)!
@@ -2304,7 +2375,7 @@ def run_all_tests():
     emu.write8(st + 0, 1)
     emu.call(0x00E488, (0x20000478,))
     assert emu.read8(0x20001439) == 0 and read_fb_grid(emu)[0][4] in ((255, 255, 255), EXPECTED_LAYER_CONTRAST[4])
-    print("[PASS 38/62] Hook 29 — Universal overlay clean exit (BLE Pairing, CapsLock, Gamepad, RGB-OFF wake) verified!")
+    print("[PASS 38/63] Hook 29 — Universal overlay clean exit (BLE Pairing, CapsLock, Gamepad, RGB-OFF wake) verified!")
     passed += 1
 
     # TEST 39: Hooks 30a-30d — Shared 0x20002374 Liana TX Buffer Atomic Lock & Contention Recovery!
@@ -2334,7 +2405,7 @@ def run_all_tests():
     emu.write16(pkt_addr + 4, 3)  # len = 3 (1B payload + 2B cmd/subcmd)
     emu.call(0x00A106, (pkt_addr,))
     assert emu.read8(0x2000143A) == 0 and len(sent_2374) == 3
-    print("[PASS 39/62] Hooks 30a-30d — Shared 0x20002374 Liana TX atomic lock + zero-priority-inversion contention verified!")
+    print("[PASS 39/63] Hooks 30a-30d — Shared 0x20002374 Liana TX atomic lock + zero-priority-inversion contention verified!")
     passed += 1
 
     # ==================================================================
@@ -2431,7 +2502,7 @@ def run_all_tests():
         ("DOWN", "0xf02c", 0), ("UP", "0xf02c", 0),
         ("DOWN", "0xf01a", 0), ("UP", "0xf01a", 0),
     ], f"Rapid Space->W rollover failed! Got {hid_seq}"
-    print(f"[PASS 40/62] Rapid Spacebar rollover (Space↓→W↓→Space↑→W↑ @ 60ms): ZERO FN2 misfire, exact FIFO {hid_seq}!")
+    print(f"[PASS 40/63] Rapid Spacebar rollover (Space↓→W↓→Space↑→W↑ @ 60ms): ZERO FN2 misfire, exact FIFO {hid_seq}!")
     passed += 1
 
     # TEST 41: Fast Nested Rollover (Space↓→I↓→I↑→Space↑ < 100ms) + Trailing Previous-Word Key-Up (O↓→Space↓→O↑→Space↑)
@@ -2457,7 +2528,7 @@ def run_all_tests():
         ("DOWN", "0xf02c", 0), ("UP", "0xf02c", 0),
         ("DOWN", "0xf00c", 0), ("UP", "0xf00c", 0),
     ], f"Fast nested rollover failed: {hid_seq}"
-    print("[PASS 41/62] Trailing prev-word O↑ pass-through + 60ms fast nested rollover -> ZERO FN2 misfire, exact ' i'!")
+    print("[PASS 41/63] Trailing prev-word O↑ pass-through + 60ms fast nested rollover -> ZERO FN2 misfire, exact ' i'!")
     passed += 1
 
     # TEST 42: Quick Single Spacebar Tap (zero HUD flicker!) & Tap Pulse Width == 12 ms (Hook 33)
@@ -2467,7 +2538,7 @@ def run_all_tests():
     km_step_key(emu, mbase, 4, 6, 405, pressed=False); emu.call(0x00670E)
     assert emu.read8(0x200026FA) == 0 and emu.read8(0x20001440) == 0
     assert ("TAP_ASYNC", 0xF02C, 12) in ev, f"Expected 12ms TAP Space pulse: {ev}"
-    print("[PASS 42/62] Single Spacebar tap -> 12 ms responsive TAP pulse, active_layer NEVER flickers to FN2!")
+    print("[PASS 42/63] Single Spacebar tap -> 12 ms responsive TAP pulse, active_layer NEVER flickers to FN2!")
     passed += 1
 
     # TEST 43: Intentional Hold (>=200ms), Fast Permissive Chord (>=100ms), AND TG(FN3) Layer Preservation!
@@ -2500,7 +2571,7 @@ def run_all_tests():
     assert emu.read8(0x200026FA) == 2
     km_step_key(emu, mbase, 4, 6, 830, pressed=False); emu.call(0x00670E)
     assert emu.read8(0x200026FA) == 4, "Hold MO(FN2) release failed to restore TG(FN3) Layer 4!"
-    print("[PASS 43/62] Intentional Hold (>=200ms) + Permissive Chord (>=100ms) + TG(FN3) Layer 4 preservation verified!")
+    print("[PASS 43/63] Intentional Hold (>=200ms) + Permissive Chord (>=100ms) + TG(FN3) Layer 4 preservation verified!")
     passed += 1
 
     # TEST 44: BT Key Rollover Protection (Space↓→'1'↓→Space↑→'1'↑ NEVER triggers BT1!) + 16-bit SysTick Wraparound!
@@ -2535,7 +2606,7 @@ def run_all_tests():
     km_step_key(emu, mbase, 4, 6, 0x000A, pressed=None); emu.call(0x00670E)
     assert emu.read8(0x200026FA) == 2, "Wraparound bug: 210ms failed to activate FN2!"
     km_step_key(emu, mbase, 4, 6, 0x000C, pressed=False); emu.call(0x00670E)
-    print("[PASS 44/62] BT key ('1'..'4') rollover protection (' 1' != BT1!) + 16-bit SysTick wraparound verified!")
+    print("[PASS 44/63] BT key ('1'..'4') rollover protection (' 1' != BT1!) + 16-bit SysTick wraparound verified!")
     passed += 1
 
     # TEST 45: Hook 32 — KeyMatrix Break-Before-Make GPIO Ordering Audit (0x00713E)!
@@ -2554,7 +2625,7 @@ def run_all_tests():
         assert op_low == (col_pins[prev_c], 0), f"Col {c} did not drive prev col {prev_c} LOW first: {op_low}"
         assert op_high == (col_pins[c], 1), f"Col {c} did not drive cur col {c} HIGH second: {op_high}"
         assert op_scan == ("SCAN", c), f"Col {c} scan order wrong: {op_scan}"
-    print("[PASS 45/62] Hook 32 — KeyMatrix scan Break-Before-Make verified across all 14 columns (prev LOW -> cur HIGH -> scan)!")
+    print("[PASS 45/63] Hook 32 — KeyMatrix scan Break-Before-Make verified across all 14 columns (prev LOW -> cur HIGH -> scan)!")
     passed += 1
 
     # TEST 46: End-to-End 11-Layer Macro Liana HID Round-Trip (ap2d_studio <-> 0x008B00 <-> SPI Flash <-> 0x007AB0 Playback!)
@@ -2635,7 +2706,7 @@ def run_all_tests():
     assert emu.call(0x007AB0) == 0  # resumes after 15ms, executes UP 0xF004, hits 0,0,0 terminator and stops!
     assert play_log == [("DOWN", "0xf004"), ("DELAY", 15), ("UP", "0xf004")], f"Macro playback mismatch: {play_log}"
     assert emu.read8(0x20002894) == 0, "Macro running flag not cleared after completion!"
-    print("[PASS 46/62] End-to-End 11-Layer Macro Liana HID round-trip + Layer 9 playback (0x008B00 -> 0x007AB0) verified!")
+    print("[PASS 46/63] End-to-End 11-Layer Macro Liana HID round-trip + Layer 9 playback (0x008B00 -> 0x007AB0) verified!")
     passed += 1
 
     # TEST 47: Hook 36b — Priority-6 Infinite Hang Fix in Thread Macro Driver (0x007AB0) on 0xFF Flash & Unterminated Macro!
@@ -2659,7 +2730,7 @@ def run_all_tests():
     emu.write16(0x20002894 + 0x0E, 6)      # vlen = 6 (exact 2 ops, no 0,0,0!)
     ret_nt = emu.call(0x007AB0, max_steps=5000)
     assert ret_nt == 0 and emu.read8(0x20002894) == 0 and emu.read32(0x20002894 + 4) == 0 and stopped_timer[0] == 2
-    print("[PASS 47/62] Hook 36b — Priority-6 Macro hang fix verified on erased 0xFF Flash & unterminated macro!")
+    print("[PASS 47/63] Hook 36b — Priority-6 Macro hang fix verified on erased 0xFF Flash & unterminated macro!")
     passed += 1
 
     # TEST 48: Hooks 37a & 37b — Keymap Save preserves Active Macros & clearMacro immediately restores Keymap!
@@ -2685,7 +2756,7 @@ def run_all_tests():
     # Now call clearMacro (0x007C4E -> Hook 37a -> erases 0x20000 & reloads keymap immediately!)
     emu.call(0x007C4E)
     assert emu.read16(KEYMAP_RAM_NEW + 1 * 122 + 28 * 2) == 0xF000, "Hook 37a clearMacro failed to restore underlying keycode immediately!"
-    print("[PASS 48/62] Hooks 37a & 37b — Keymap save preserves active macros & clearMacro restores keymap instantly!")
+    print("[PASS 48/63] Hooks 37a & 37b — Keymap save preserves active macros & clearMacro restores keymap instantly!")
     passed += 1
 
     # ==================================================================
@@ -2748,7 +2819,7 @@ def run_all_tests():
     emu.write16(0x200003D0, 512); emu.call(0x0065A4, ((0 << 16) | (2 << 8) | 1,))
     km_step_key(emu, mbase, 4, 10, 516, pressed=False); emu.call(0x00670E)
     assert emu.read8(0x200026FA) == 4 and ("DOWN", 0xF045, 4) in ev and ("UP", 0xF045, 4) in ev, f"49f failed: L={emu.read8(0x200026FA)} ev={ev}"
-    print("[PASS 49/62] EXACT USER KEYMAP key#58 (TG(L4)/TG(L0)+TAP Left): tap, hold-lock, permissive-hold, Space MO(L2) restore ALL verified!")
+    print("[PASS 49/63] EXACT USER KEYMAP key#58 (TG(L4)/TG(L0)+TAP Left): tap, hold-lock, permissive-hold, Space MO(L2) restore ALL verified!")
     passed += 1
 
     # TEST 50: ALL 4 TG FLAG CLASSES (0x00, 0x01, 0x02, 0x03) + Normal Keys at MO Positions + MO+TG Coexistence!
@@ -2807,7 +2878,7 @@ def run_all_tests():
     emu.call(0x0065A4, ((1 << 16) | (3 << 8) | 12,))        # REAL 0x0065A4 -> 0x0080F0(TG L5)!
     emu.call(0x0065A4, ((0 << 16) | (3 << 8) | 12,))        # release -> STAYS LOCKED ON L5!
     assert emu.read8(0x200026FA) == 5, f"50f flags==0x02 TG(L5) failed: got {emu.read8(0x200026FA)}"
-    print("[PASS 50/62] All 4 TG flag classes (0x00/0x01/0x02/0x03), normal keys at MO positions & MO+TG coexistence verified!")
+    print("[PASS 50/63] All 4 TG flag classes (0x00/0x01/0x02/0x03), normal keys at MO positions & MO+TG coexistence verified!")
     passed += 1
 
     # TEST 51: Hook 38 — IdleHook ARMv6-M WFI, SCB->SCR.SLEEPDEEP==0, Zero Divisions & Idle Spin Benchmark!
@@ -2839,7 +2910,7 @@ def run_all_tests():
     wfi_before = emu.wfi_count
     emu.call(0x009C68)
     assert emu.wfi_count == wfi_before + 1 and misc_wakes == [0x10]
-    print(f"[PASS 51/62] Hook 38 — IdleHook ARMv6-M WFI ({ih_insns} insns/wake, SLEEPDEEP=0, no division on wrap, no duplicate sleep event)")
+    print(f"[PASS 51/63] Hook 38 — IdleHook ARMv6-M WFI ({ih_insns} insns/wake, SLEEPDEEP=0, no division on wrap, no duplicate sleep event)")
     passed += 1
 
     # TEST 52: Hooks 39a-39e — 14x Faster BLE DeepSleep1 Entry (~100 ms vs 1,470 ms) + DUAL_ROLE Guard + u16 Wrap!
@@ -2886,7 +2957,7 @@ def run_all_tests():
     emu.write8(0x20002730, 0)
     emu.call(lbls["patch_ble_ack_wait"], (0x20002700,))
     assert ds_delays[0] == 50, f"BLE ACK timeout safety ceiling wrong: {ds_delays[0]}"
-    print("[PASS 52/62] Hooks 39a-39e — BLE ACK polling, DUAL_ROLE guard and 16-bit rollover verified")
+    print("[PASS 52/63] Hooks 39a-39e — BLE ACK polling, DUAL_ROLE guard and 16-bit rollover verified")
     passed += 1
 
     # TEST 53: Hooks 40a-40b — LIS2DH IMU Boot Power-Down & Gamepad Toggle On-Demand Wake/Sleep!
@@ -2907,7 +2978,7 @@ def run_all_tests():
     emu.call(0x00B144)  # toggle ON
     emu.call(0x00B144)  # toggle OFF
     assert imu_ops == ["WAKE_100HZ", "SET_MODE_0"], f"Gamepad toggle IMU power failed: {imu_ops}"
-    print("[PASS 53/62] Hooks 40a-40b — LIS2DH power-down at boot, gamepad wake and shutdown verified")
+    print("[PASS 53/63] Hooks 40a-40b — LIS2DH power-down at boot, gamepad wake and shutdown verified")
     passed += 1
 
     # TEST 54: Hooks 41a-41c — Zero-Leakage 5V LED Rail (pin 0x1A), Conditional DeepSleep Wake & Exact Frame Comparison!
@@ -2963,7 +3034,7 @@ def run_all_tests():
     before = emu.insn_count
     emu.call(lbls["patch_anim_smart_push_and_delay"], (1,))
     assert emu.insn_count - before < 280 and dma_cnt[0] == 4
-    print("[PASS 54/62] Hooks 41a-41c — LED power pin, conditional wake, exact frame comparison and static DMA skip verified")
+    print("[PASS 54/63] Hooks 41a-41c — LED power pin, conditional wake, exact frame comparison and static DMA skip verified")
     passed += 1
 
     # TEST 55: Hooks 42a-42b — W25X20CL External SPI NOR Flash Deep Power-Down (0xB9) & Release (0xAB + 12.5 us)!
@@ -2981,7 +3052,7 @@ def run_all_tests():
     emu.call(lbls["patch_deepsleep_exit_periph"])
     wake_insns = emu.insn_count - c0
     assert spi_seq == ["CS_LOW", "TX_0xAB", "CS_HIGH", "LED_WAKE"] and wake_insns >= 400, f"Flash DPD exit wrong: {spi_seq} ({wake_insns})"
-    print(f"[PASS 55/62] Hooks 42a-42b — W25X20CL Deep Power-Down (0xB9) and release (0xAB, {wake_insns} instructions) verified")
+    print(f"[PASS 55/63] Hooks 42a-42b — W25X20CL Deep Power-Down (0xB9) and release (0xAB, {wake_insns} instructions) verified")
     passed += 1
 
     # TEST 56: Hooks 43a-43d — On-Demand SAR ADC Power Gating (100% -> 0.00005% = 2,000,000x Duty Reduction)!
@@ -3006,7 +3077,7 @@ def run_all_tests():
     emu.hooks[0x00D96C] = lambda e: (e.write16(e.r[1], 0x0A55) or True)
     emu.call(lbls["patch_adc_read_and_poweroff"], (0, 0x20002800))
     assert emu.read16(0x20002800) == 0x0A55 and (emu.mmio[HT_ADC_CR] & 0x80) == 0, "ADC not powered OFF after sample!"
-    print("[PASS 56/62] Hooks 43a-43d — On-demand SAR ADC enable, conversion and shutdown verified")
+    print("[PASS 56/63] Hooks 43a-43d — On-demand SAR ADC enable, conversion and shutdown verified")
     passed += 1
 
     # TEST 57: Hooks 44a-44c — USB PHY PDWN/LPMODE + CKCU 48MHz USBDEN Clock Gate in BLE Mode & Hot-Plug!
@@ -3029,32 +3100,36 @@ def run_all_tests():
     emu.mmio[HT_USB_CSR] = _checked_usb_csr
     emu.call(lbls["patch_usb_phy_gate_on"])
     assert (emu.mmio[CKCU_AHBCCR] & 0x400) == 0x400 and (emu.mmio[HT_USB_CSR] & 0x0C) == 0 and emu.read8(0x20001466) == 0
-    print("[PASS 57/62] Hooks 44a-44c — USB PHY PDWN/LPMODE + CKCU 48MHz USBDEN gate OFF in BLE & zero-fault hot-plug verified!")
+    print("[PASS 57/63] Hooks 44a-44c — USB PHY PDWN/LPMODE + CKCU 48MHz USBDEN gate OFF in BLE & zero-fault hot-plug verified!")
     passed += 1
 
     # TEST 58: Real veto list, sleep handshake, DeepSleep1 and wake paths.
     verify_sleep_cycle()
-    print("[PASS 58/62] BLE sleep and wake with RGB on/off, immediate/delayed/missing ACK, late key and USB veto")
+    print("[PASS 58/63] BLE sleep and wake with RGB on/off, immediate/delayed/missing ACK, late key and USB veto")
     passed += 1
 
     verify_led_clock(lbls)
-    print("[PASS 59/62] Veto_LED boundaries for every 10..3600 s setting, RTOS rollover and activity resets")
+    print("[PASS 59/63] Veto_LED boundaries for every 10..3600 s setting, RTOS rollover and activity resets")
     passed += 1
 
     verify_sleep_slot()
-    print("[PASS 60/62] Studio HID -> config event -> SPI erase/write -> cold boot and unchanged-write guard")
+    print("[PASS 60/63] Studio HID -> config event -> SPI erase/write -> cold boot and unchanged-write guard")
     passed += 1
 
     verify_host_indicators()
-    print("[PASS 61/62] All host lock bit combinations, indicator modes, overlay expiry and sleep")
+    print("[PASS 61/63] All host lock bit combinations, indicator modes, overlay expiry and sleep")
     passed += 1
 
     old, new = verify_dma_mapping(stock_fw, lbls)
-    print(f"[PASS 62/62] 213 stock vs patched SPI packets identical, RGB packing {old} -> {new} instructions")
+    print(f"[PASS 62/63] 213 stock vs patched SPI packets identical, RGB packing {old} -> {new} instructions")
     passed += 1
 
-    assert passed == 62
-    print(f"\nALL {passed}/62 EMULATOR, TG/DUAL-ROLE, 11-LAYER MACRO, WIRE-PROTOCOL, BLE 5.0, POWER, VETO_LED, RGB & STABILITY TESTS PASSED")
+    fill, pixel = verify_rgb_fast_paths(stock_fw)
+    print(f"[PASS 63/63] RGB fill {fill[0]} -> {fill[1]} and pixel store {pixel[0]} -> {pixel[1]} instructions, same memory and registers")
+    passed += 1
+
+    assert passed == 63
+    print(f"\nALL {passed}/63 EMULATOR, TG/DUAL-ROLE, 11-LAYER MACRO, WIRE-PROTOCOL, BLE 5.0, POWER, VETO_LED, RGB & STABILITY TESTS PASSED")
 
 
 if __name__ == "__main__":

@@ -451,6 +451,44 @@ def emit_led_dma_pack(a, stock):
     a.flush_pool()
 
 
+def emit_led_fill(a):
+    """Fast path inside 0xFF5C. Its prologue already saved r4..r7 and LR."""
+    a.label("patch_led_fill")
+    # Also prepare the stock loop, used for other dimensions or odd buffers.
+    a.mov_r(5, 0)
+    a.mov_r(7, 1)
+    a.movs_i(6, 0)
+    a.ldrb_i(2, 5)
+    a.cmp_i(2, 14)
+    a.bcc("ne", "fill_return")
+    a.ldrb_i(2, 5, 1)
+    a.cmp_i(2, 5)
+    a.bcc("ne", "fill_return")
+    a.ldr_i(0, 5, 4)
+    a.movs_i(2, 3)
+    a.tst(0, 2)
+    a.bcc("ne", "fill_return")
+
+    # Form four RGB triples as three little-endian words. The high byte
+    # of the incoming color can contain stack padding. Discard it first.
+    a.lsls_i(3, 1, 8)
+    a.lsrs_i(1, 3, 8)
+    a.lsrs_i(2, 1, 8)
+    a.lsls_i(4, 1, 16)
+    a.orrs(2, 4)                    # G B R G
+    a.lsrs_i(4, 1, 16)
+    a.orrs(3, 4)                    # B R G B
+    a.lsls_i(4, 1, 24)
+    a.orrs(1, 4)                    # R G B R
+    for _ in range(17):
+        a.emit16(0xC00E)            # stmia r0!, {r1, r2, r3}
+    a.str_i(1, 0)                   # last two pixels, no padding writes
+    a.strh_i(2, 0, 4)
+    a.movs_i(2, 0)                  # Z=1 -> branch to stock epilogue
+    a.label("fill_return")
+    a.bx_lr()
+
+
 def build_patch_code(stock=None):
     a = ThumbAsm(PATCH_BASE)
 
@@ -2670,8 +2708,9 @@ def build_patch_code(stock=None):
     a.orrs(0, 1)
     a.bx_lr()
 
-    # The normal firmware version stays 3.08. Only an opt-in AP2D read
-    # asks for the extension. r0 points to 16 bytes of caller scratch
+    # The normal firmware version stays 3.08. AP2D must remain byte
+    # compatible with Studio v6. AP2V also requests a minor version.
+    # r0 points to 16 bytes of caller scratch
     # space with seconds already in bytes 0..1, r4 is the request.
     a.label("patch_sleep_read_response")
     a.ldr_i(2, 4, 0x18)
@@ -2680,14 +2719,25 @@ def build_patch_code(stock=None):
     a.ldrh_i(3, 4, 4)
     a.cmp_i(3, 6)                  # cmd + subcmd + "AP2D"
     a.bcc("ne", "sleep_read_done")
-    for i, byte in enumerate(b"AP2D"):
+    for i, byte in enumerate(b"AP2"):
         a.ldrb_i(3, 2, i)
         a.cmp_i(3, byte)
         a.bcc("ne", "sleep_read_done")
+    a.ldrb_i(3, 2, 3)
+    a.cmp_i(3, ord("D"))
+    a.bcc("eq", "sleep_read_major")
+    a.cmp_i(3, ord("V"))
+    a.bcc("ne", "sleep_read_done")
+    a.movs_i(3, 1)
+    a.strb_i(3, 0, 7)
+    a.movs_i(1, 8)
+    a.b("sleep_read_tag")
+    a.label("sleep_read_major")
+    a.movs_i(1, 7)
+    a.label("sleep_read_tag")
     for i, byte in enumerate(b"AP2D\x06", start=2):
         a.movs_i(3, byte)
         a.strb_i(3, 0, i)
-    a.movs_i(1, 7)
     a.label("sleep_read_done")
     a.bx_lr()
 
@@ -2835,6 +2885,7 @@ def build_patch_code(stock=None):
         with open(STOCK_BIN, "rb") as source:
             stock = source.read()
     emit_led_dma_pack(a, stock)
+    emit_led_fill(a)
     emit_rgb_effects(a)
     return a.assemble()
 
@@ -2965,19 +3016,18 @@ def main():
     #   0x00e300: cmp  r0, #0                 (0028)
     #   0x00e302: bne  0x00e31c               (2 B -> falls into stock switch table untouched!)
     #   0x00e304: pop  {r0, r4, r5, pc}       (31bd)
-    #   0x00e306..0x00e31b: nop * 11
+    #   0x00e306..0x00e31b: unreachable, keep the stock bytes
     h12 = (
         struct.pack("<HH", 0xB538, 0x0004)
         + encode_bl(0x00E2FC, labels["patch_rgb_hook"])
         + struct.pack("<H", 0x2800)
         + encode_bcc("ne", 0x00E302, 0x00E31C)
         + struct.pack("<H", 0xBD31)
-        + struct.pack("<H", 0xBF00) * 11
     )
     verify_and_patch(
         buf,
         0x00E2F8,
-        "38b5 0400 2500 b635 2878 6978 8142 08d0 0128 04d0 0228 02d0 2000 fff754fd 2878 6870 2878",
+        "38b5 0400 2500 b635 2878 6978 8142",
         h12,
         "led_render_effect -> 7 creative RGB effects + auto-upgrade solid primaries",
     )
@@ -3253,8 +3303,9 @@ def main():
     verify_and_patch(buf, 0x0123B0, "80b5 0028 02d1 fff7d0ff", h41a, "LED hw power -> cut 5V rail (pin 0x1A) to 0 uA when RGB OFF")
     h41b = encode_bl(0x00F0BC, labels["patch_deepsleep_led_wake"]) + struct.pack("<HHH", 0xBF00, 0xBF00, 0xBF00)
     verify_and_patch(buf, 0x00F0BC, "0120 00f005f8 fbf7a6fc", h41b, "DeepSleep wake -> keep 5V LED rail OFF when RGB is OFF")
-    h41c = encode_bl(0x013566, labels["patch_anim_smart_push_and_delay"]) + struct.pack("<H", 0xBF00) * 7
-    verify_and_patch(buf, 0x013566, "0028 01d0 fef753fe 0220 f5f7c4fc f7f71dfd", h41c, "Thread Animate -> exact framebuffer SPI0 DMA skip + 60 ms RGB-OFF sleep")
+    h41c = encode_bl(0x013566, labels["patch_anim_smart_push_and_delay"]) + encode_b(0x01356A, 0x01355E)
+    verify_and_patch(buf, 0x013566, "0028 01d0 fef753fe", h41c + struct.pack("<H", 0xBF00),
+                     "Thread Animate -> exact framebuffer SPI0 DMA skip + 60 ms RGB-OFF sleep")
 
     # Hooks 42a-42b: W25X20CL External SPI NOR Flash Deep Power-Down (0xB9/0xAB) during DeepSleep!
     verify_and_patch(buf, 0x00F3A4, "fff782fe", encode_bl(0x00F3A4, labels["patch_deepsleep_enter_periph"]), "DeepSleep entry -> W25X20CL Deep Power-Down (0xB9 -> 1 uA)")
@@ -3340,6 +3391,26 @@ def main():
     # Hook 51. Old clients still get exactly two bytes.
     verify_and_patch(buf, 0x009B9C, "a061 0221", encode_bl(0x009B9C, labels["patch_sleep_read_response"]),
                      "Opt-in v6 identification on BLE timeout read")
+
+    # Hook 52. Preserve the original non-5x14 fallback at 0xFF64.
+    fill = encode_bl(0x00FF5E, labels["patch_led_fill"]) + encode_bcc("eq", 0x00FF62, 0x00FF92)
+    verify_and_patch(buf, 0x00FF5E, "0500 0f00 0026", fill, "Fill four RGB pixels per aligned store")
+
+    # Hook 53. Stock 0x105A4 has already checked both bounds and loaded
+    # the framebuffer and row stride. Keep the original return registers.
+    pixel = ThumbAsm(0x0105BE)
+    pixel.adds_r(4, 4, 1)           # row * width + column
+    pixel.lsls_i(2, 4, 1)
+    pixel.adds_r(2, 2, 4)
+    pixel.adds_r(0, 0, 2)
+    pixel.strb_i(3, 0)
+    pixel.lsrs_i(1, 3, 8)
+    pixel.strb_i(1, 0, 1)
+    pixel.lsrs_i(1, 3, 16)
+    pixel.strb_i(1, 0, 2)
+    pixel.pop([0, 1, 4, 5, 6], pc=True)
+    verify_and_patch(buf, 0x0105BE, "6200 1219 8018 4a00 5118 4018 6946 0322 f5f7 edf8",
+                     pixel.assemble()[0], "Store RGB channels directly without a three-byte memcpy")
 
     if BASE_ADDR + len(buf) > 0x20000:
         raise ValueError("Output exceeds 128KB HT32F52352 Internal Flash")
