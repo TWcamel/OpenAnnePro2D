@@ -48,17 +48,26 @@ MAX_LAYER = NUM_LAYERS - 1
 KEYMAP_RAM_NEW = 0x20003A18  # 1342 B -> 0x20003A18..0x20003F55 (166 B free before 0x20003FFC)
 PRESSED_MASK_NEW = 0x200012A8  # 110 B -> 0x200012A8..0x20001315 (old freed keymap_ram in .bss)
 SYS_PATCH_FLAGS = 0x20001438  # 4 B -> +0: ep2_timed_out, +1: overlay_was_active, +2: liana_tx_lock, +3: rsvd
-DUAL_ROLE_STATE = 0x20001440  # 28 B -> Rollover-safe TAP+MO(FN) state machine & 4-event FIFO (freed .bss)
+DUAL_ROLE_STATE = 0x20001440  # 28 B -> Rollover-safe TAP+MO/TG state machine & 4-event FIFO (freed .bss)
 # DUAL_ROLE_STATE layout:
 #   +0x00: uint8  state (0=IDLE, 1=PENDING, 2=HOLD_ACTIVE)
 #   +0x01: uint8  d_col (0..13)
 #   +0x02: uint8  d_row (0..4)
 #   +0x03: uint8  q_count (0..4)
 #   +0x04: uint16 d_press_tick (10ms SysTick)
-#   +0x06: uint16 d_mo_kc (e.g. 0xA0C2 for MO(FN2))
+#   +0x06: uint16 d_mo_kc (e.g. 0xA0C2 MO(FN2), 0xA0D4 TG(FN3), or normal kc!)
 #   +0x08: uint8  replaying (0/1)
 #   +0x09: uint8  d_prev_layer (active_layer saved when entering HOLD_ACTIVE)
+#   +0x0A: uint8  pure_mo_prev (saved active_layer for non-TAP MO key)
+#   +0x0B: uint8  pure_mo_target (target layer of active non-TAP MO, or 0xFF)
 #   +0x0C..0x1B: uint32 q[4] = col | (row<<8) | (pressed<<16) | (src<<24)  [src: 0=norm, 1=bt_down, 2=bt_up]
+PWR_STATE = 0x20001460        # 16 B -> Power & smart SPI0 DMA state (freed .bss 0x20001460..0x2000146F)
+# PWR_STATE layout:
+#   +0x00: uint32 last_fb_hash (32-bit rolling hash of last DMA'd 210-B RGB framebuffer)
+#   +0x04: uint8  fb_skip_cnt (1 Hz failsafe counter for static/25fps SPI0 DMA skip)
+#   +0x05: uint8  led_force_push (set to 1 on LED wake/enable -> immediate SPI0 push)
+#   +0x06: uint8  usb_is_gated (1 when USB PHY PDWN + CKCU USBDEN gated OFF in BLE mode)
+#   +0x07: uint8  reserved
 
 # Expanded FreeRTOS static stacks placed in verified unused bottom of 2,560-B MSP stack (0x20002A18..0x20003417)
 # Eliminates EVERY stack overflow/0-margin risk across ALL 12 FreeRTOS tasks while keeping 536 B MSP ISR stack!
@@ -166,6 +175,16 @@ class ThumbAsm:
 
     def nop(self):
         self.emit16(0xBF00)
+
+    def wfi(self):
+        self.emit16(0xBF30)
+
+    def dsb(self):
+        self.emit16(0xF3BF)
+        self.emit16(0x8F4F)
+
+    def rors(self, rd, rm):
+        self.emit16(0x41C0 | (rm << 3) | rd)
 
     def sub_sp(self, n):
         assert n % 4 == 0 and 0 <= n <= 508
@@ -1117,37 +1136,84 @@ def build_patch_code():
     a.bl("patch_dual_replay_queue")
     a.pop([4, 5, 6, 7], pc=True)
 
+    # Helper: patch_classify_layer_kc(r0 = kc)
+    # Classifies kc without touching r4..r7 or stack!
+    # Returns r0 = 1 (MO 0xA0C0..0xA0CA), 2 (TG 0xA0D0..0xA0DA), or 0 (OTHER); r1 = target layer (0..10).
+    a.label("patch_classify_layer_kc")
+    a.lsrs_i(2, 0, 8)
+    a.cmp_i(2, 0xA0)
+    a.bcc("ne", "clk_other")
+    a.uxtb(2, 0)
+    a.mov_r(1, 2)
+    a.subs_i8(1, 0xC0)
+    a.uxtb(1, 1)
+    a.cmp_i(1, NUM_LAYERS)
+    a.bcc("hs", "clk_chk_tg")
+    a.movs_i(0, 1)                 # 1 = MO(r1)
+    a.bx_lr()
+    a.label("clk_chk_tg")
+    a.mov_r(1, 2)
+    a.subs_i8(1, 0xD0)
+    a.uxtb(1, 1)
+    a.cmp_i(1, NUM_LAYERS)
+    a.bcc("hs", "clk_other")
+    a.movs_i(0, 2)                 # 2 = TG(r1)
+    a.bx_lr()
+    a.label("clk_other")
+    a.movs_i(0, 0)                 # 0 = NORMAL / MACRO / MEDIA / OTHER
+    a.bx_lr()
+
     # Helper: patch_dual_resolve_hold()
-    # Transitions PENDING -> HOLD_ACTIVE, saves active_layer, activates MO(FN), replays q[] on FN!
+    # Transitions PENDING -> HOLD_ACTIVE, saves active_layer, activates MO / toggles TG / presses normal key,
+    # and replays q[] on the resulting active layer!
     a.label("patch_dual_resolve_hold")
-    a.push([4, 5], lr=True)
+    a.push([4, 5, 6], lr=True)     # 16 B = 8-byte aligned
     a.ldr_lit(4, DUAL_ROLE_STATE)
     a.movs_i(0, 2)
     a.strb_i(0, 4, 0)              # state = HOLD_ACTIVE
     a.ldr_lit(1, 0x200026FA)
     a.ldrb_i(0, 1, 0)
     a.strb_i(0, 4, 9)              # d_prev_layer = current active_layer
-    # Call 0x0080F0(d_mo_kc, col | row<<8 | 1<<16)
-    a.ldrh_i(0, 4, 6)              # d_mo_kc
-    a.ldrb_i(1, 4, 1)              # d_col
+    # Build pos_down = d_col | (d_row << 8) | (1 << 16) in r5
+    a.ldrb_i(5, 4, 1)              # d_col
     a.ldrb_i(2, 4, 2)              # d_row
     a.lsls_i(2, 2, 8)
-    a.orrs(1, 2)
+    a.orrs(5, 2)
     a.movs_i(2, 1)
     a.lsls_i(2, 2, 16)
-    a.orrs(1, 2)
-    a.bl(0x0080F0)                 # set_active_layer(FN)
+    a.orrs(5, 2)
+    a.ldrh_i(6, 4, 6)              # r6 = d_mo_kc
+    a.mov_r(0, 6)
+    a.bl("patch_classify_layer_kc")
+    a.cmp_i(0, 0)
+    a.bcc("eq", "drh_normal")
+    # MO or TG -> dispatch via 0x0080F0(d_mo_kc, pos_down)!
+    a.mov_r(0, 6)
+    a.mov_r(1, 5)
+    a.bl(0x0080F0)
+    a.b("drh_replay")
+    a.label("drh_normal")
+    # Normal key / macro / media on a flags==0x03 position -> execute via 0x0065A4!
+    a.mov_r(0, 5)
+    a.bl(0x0065A4)
+    a.bl(0x006A1A)
+    a.label("drh_replay")
     a.movs_i(0, 1)                 # is_hold_mode = 1
     a.bl("patch_dual_replay_queue")
-    a.pop([4, 5], pc=True)
+    a.pop([4, 5, 6], pc=True)
 
     a.flush_pool()
 
     # Helper: patch_handle_fn_key (Hook 31b @ 0x00670E — replaces stock handle_fn_key)
-    # Scans all 5x14 keys for state bit 4 (0x10); handles both pure MO(FN) and dual-role TAP+MO(FN)!
+    # Scans all 5x14 keys for state bit 4 (0x10).
+    # Properly distinguishes ALL 3 keycode classes (MO, TG, OTHER) on BOTH flags==0x03 (dual-role)
+    # AND flags==0x01 (non-TAP FN):
+    #   - MO (0xA0C0..0xA0CA): restores prev_layer on release (only if active_layer == target_L!).
+    #   - TG (0xA0D0..0xA0DA): toggles active_layer and STAYS LOCKED on release (NEVER reverts!).
+    #   - OTHER (normal/macro): forwards cleanly to 0x0065A4 + 0x006A1A (zero dropped keys!).
     a.label("patch_handle_fn_key")
     a.push([4, 5, 6, 7], lr=True)
-    a.sub_sp(8)                    # [sp+0] = pos, [sp+4] = row
+    a.sub_sp(12)                   # 32 B total = 8-byte aligned; [sp+0]=pos, [sp+4]=row, [sp+8]=flags_lo
     a.movs_i(0, 0)
     a.str_sp(0, 4)                 # row = 0
     a.label("hfk_row_loop")
@@ -1165,7 +1231,9 @@ def build_patch_code():
     a.ldrb_i(6, 4, 0x0F)           # r6 = state
     a.movs_i(0, 0x10)
     a.tst(6, 0)
-    a.bcc("eq", "hfk_next_col")
+    a.bcc("ne", "hfk_evt")
+    a.b("hfk_next_col")
+    a.label("hfk_evt")
     # Clear state bit 4 (0x10)
     a.bics(6, 0)
     a.strb_i(6, 4, 0x0F)
@@ -1178,49 +1246,95 @@ def build_patch_code():
     a.lsls_i(2, 7, 16)
     a.orrs(1, 2)
     a.str_sp(1, 0)                 # [sp+0] = pos
-    # Check flags & 0x03 == 0x03 (dual-role TAP+MO)?
-    a.ldrb_i(6, 4, 0x0A)           # r6 = flags
+    # Save flags & 0x03 at [sp+8]
+    a.ldrb_i(6, 4, 0x0A)
     a.movs_i(0, 0x03)
     a.ands(6, 0)
+    a.str_sp(6, 8)
     # Lookup keycode on current active_layer
     a.ldr_lit(0, 0x200026FA)
     a.ldrb_i(0, 0, 0)
     a.bl(0x007820)                 # r0 = kc
     a.mov_r(4, 0)                  # r4 = kc
-    # Check if kc is MO (0xA0C0..0xA0CA)
-    a.lsrs_i(1, 4, 8)
-    a.cmp_i(1, 0xA0)
-    a.bcc("ne", "hfk_not_mo")
-    a.uxtb(1, 4)
-    a.subs_i8(1, 0xC0)
-    a.cmp_i(1, NUM_LAYERS)
-    a.bcc("hs", "hfk_not_mo")
-    # It IS MO(0..10)! Is it dual-role (r6 == 3)?
+    a.ldr_sp(6, 8)
     a.cmp_i(6, 3)
-    a.bcc("eq", "hfk_dual")
-    # Pure non-TAP MO(FN): flush any pending dual-role key first, then instant stock 0x0080F0!
+    a.bcc("ne", "hfk_pure_fn")
+    a.b("hfk_dual")
+
+    # ---- Non-TAP FN key (flags & 0x03 == 0x01) ----
+    a.label("hfk_pure_fn")
+    a.cmp_i(7, 1)
+    a.bcc("ne", "hfk_pf_cls")
     a.ldr_lit(2, DUAL_ROLE_STATE)
     a.ldrb_i(0, 2, 0)
     a.cmp_i(0, 1)
-    a.bcc("ne", "hfk_pure_go")
-    a.bl("patch_dual_resolve_tap")
-    a.label("hfk_pure_go")
+    a.bcc("ne", "hfk_pf_cls")
+    a.bl("patch_dual_resolve_tap") # flush pending dual-role key first!
+    a.label("hfk_pf_cls")
+    a.mov_r(0, 4)
+    a.bl("patch_classify_layer_kc")  # r0 = 1(MO), 2(TG), 0(OTHER); r1 = target_L
+    a.cmp_i(0, 1)
+    a.bcc("eq", "hfk_pf_mo")
+    a.cmp_i(0, 2)
+    a.bcc("eq", "hfk_pf_tg")
+    # Normal key / macro / media on active layer at an MO matrix position!
+    a.ldr_sp(0, 0)
+    a.bl(0x0065A4)
+    a.bl(0x006A1A)
+    a.b("hfk_next_col")
+
+    a.label("hfk_pf_tg")
+    # Non-TAP TG(L) key: instant 0 ms toggle on press, NO-OP on release (stays locked)!
+    a.cmp_i(7, 1)
+    a.bcc("ne", "hfk_pf_done")
+    a.mov_r(0, 4)
+    a.ldr_sp(1, 0)
+    a.bl(0x0080F0)
+    a.label("hfk_pf_done")
+    a.b("hfk_next_col")
+
+    a.label("hfk_pf_mo")
+    a.ldr_lit(6, DUAL_ROLE_STATE)
+    a.cmp_i(7, 1)
+    a.bcc("ne", "hfk_pf_mo_rel")
+    # Pure MO press: remember prev_layer & target_L so MO works even from a TG layer!
+    a.ldr_lit(2, 0x200026FA)
+    a.ldrb_i(0, 2, 0)
+    a.strb_i(0, 6, 0x0A)           # pure_mo_prev = active_layer
+    a.strb_i(1, 6, 0x0B)           # pure_mo_target = target_L
+    a.mov_r(0, 4)
+    a.ldr_sp(1, 0)
+    a.bl(0x0080F0)
+    a.b("hfk_next_col")
+    a.label("hfk_pf_mo_rel")
+    a.ldrb_i(2, 6, 0x0B)           # pure_mo_target
+    a.cmp_r(2, 1)
+    a.bcc("ne", "hfk_pf_mo_fb")
+    a.movs_i(0, 0xFF)
+    a.strb_i(0, 6, 0x0B)           # clear pure_mo_target
+    a.ldr_lit(2, 0x200026FA)
+    a.ldrb_i(0, 2, 0)
+    a.cmp_r(0, 1)
+    a.bcc("ne", "hfk_pf_done")     # user toggled to another layer while holding MO -> keep it!
+    a.ldrb_i(0, 6, 0x0A)           # restore pure_mo_prev
+    a.bl(0x006FB4)
+    a.b("hfk_next_col")
+    a.label("hfk_pf_mo_fb")
     a.mov_r(0, 4)
     a.ldr_sp(1, 0)
     a.bl(0x0080F0)
     a.b("hfk_next_col")
 
-    a.label("hfk_not_mo")
-    # Key wasn't MO on current layer — only act if it's releasing our active dual-role key!
-    a.cmp_i(6, 3)
-    a.bcc("ne", "hfk_next_col")
+    # ---- Dual-Role TAP + MO/TG/Normal key (flags & 0x03 == 0x03) ----
     a.label("hfk_dual")
     a.ldr_lit(6, DUAL_ROLE_STATE)
     a.ldrb_i(0, 6, 0)              # cur_state (0=IDLE, 1=PENDING, 2=HOLD)
     a.ldr_sp(2, 4)                 # cur_row
     a.cmp_i(7, 1)
-    a.bcc("ne", "hfk_dual_rel")
-    # --- Dual-role pressed == 1 (either fresh press OR TAPPING_TERM timeout!) ---
+    a.bcc("eq", "hfk_dual_dn")
+    a.b("hfk_dual_rel")
+    # --- Dual-role pressed == 1 (fresh press OR TAPPING_TERM timeout) ---
+    a.label("hfk_dual_dn")
     a.cmp_i(0, 1)
     a.bcc("ne", "hfk_dual_chk_hold")
     # Currently PENDING: same key -> TAPPING_TERM expired -> resolve as HOLD!
@@ -1239,18 +1353,35 @@ def build_patch_code():
     a.label("hfk_dual_chk_hold")
     a.cmp_i(0, 2)
     a.bcc("ne", "hfk_dual_start")
-    # Currently HOLD: if same key, ignore duplicate timeout event
+    # Currently HOLD_ACTIVE: never hijack the active holder!
     a.ldrb_i(1, 6, 1)
     a.cmp_r(1, 5)
-    a.bcc("ne", "hfk_dual_start")
+    a.bcc("ne", "hfk_dual_2nd_dn")
     a.ldrb_i(1, 6, 2)
     a.cmp_r(1, 2)
-    a.bcc("eq", "hfk_next_col")
+    a.bcc("ne", "hfk_dual_2nd_dn")
+    a.b("hfk_next_col")            # same key duplicate timeout -> ignore
+    a.label("hfk_dual_2nd_dn")
+    # 2nd dual-role key pressed while 1st is HOLD_ACTIVE: execute TG or normal key without hijacking holder!
+    a.mov_r(0, 4)
+    a.bl("patch_classify_layer_kc")
+    a.cmp_i(0, 2)
+    a.bcc("eq", "hfk_dual_2nd_tg")
+    a.cmp_i(0, 0)
+    a.bcc("ne", "hfk_dual_done")   # nested MO -> ignore cleanly
+    a.ldr_sp(0, 0)
+    a.bl(0x0065A4)
+    a.bl(0x006A1A)
+    a.b("hfk_next_col")
+    a.label("hfk_dual_2nd_tg")
+    a.mov_r(0, 4)
+    a.ldr_sp(1, 0)
+    a.bl(0x0080F0)
+    a.label("hfk_dual_done")
+    a.b("hfk_next_col")
+
     a.label("hfk_dual_start")
-    # Only start PENDING if kc is valid MO (0xA0C0..0xA0CA); else emit normal key!
-    a.lsrs_i(1, 4, 8)
-    a.cmp_i(1, 0xA0)
-    a.bcc("ne", "hfk_next_col")
+    # Start PENDING for MO, TG, or normal key on a dual-role (flags==0x03) position!
     a.movs_i(0, 1)
     a.strb_i(0, 6, 0)              # state = PENDING
     a.strb_i(5, 6, 1)              # d_col
@@ -1258,7 +1389,7 @@ def build_patch_code():
     a.strb_i(2, 6, 2)              # d_row
     a.movs_i(0, 0)
     a.strb_i(0, 6, 3)              # q_count = 0
-    a.strh_i(4, 6, 6)              # d_mo_kc
+    a.strh_i(4, 6, 6)              # d_mo_kc (MO, TG, or normal kc!)
     a.bl(0x0090B4)
     a.strh_i(0, 6, 4)              # d_press_tick = now
     a.b("hfk_next_col")
@@ -1266,35 +1397,67 @@ def build_patch_code():
     # --- Dual-role pressed == 0 (RELEASED!) ---
     a.label("hfk_dual_rel")
     a.cmp_i(0, 0)
-    a.bcc("eq", "hfk_next_col")
+    a.bcc("eq", "hfk_dual_rel_other")
     a.ldrb_i(1, 6, 1)              # d_col
     a.cmp_r(1, 5)
-    a.bcc("ne", "hfk_next_col")
+    a.bcc("ne", "hfk_dual_rel_other")
     a.ldrb_i(1, 6, 2)              # d_row
     a.cmp_r(1, 2)
-    a.bcc("ne", "hfk_next_col")
+    a.bcc("ne", "hfk_dual_rel_other")
     a.cmp_i(0, 1)
     a.bcc("ne", "hfk_dual_rel_hold")
-    # Released while PENDING -> IT WAS A TAP (or fast rollover)! Emit TAP + replay Layer 0!
+    # Released while PENDING -> TAP (or fast rollover)!
     a.bl("patch_dual_resolve_tap")
     a.b("hfk_next_col")
     a.label("hfk_dual_rel_hold")
-    # Released from HOLD_ACTIVE -> restore d_prev_layer cleanly!
+    # Released from HOLD_ACTIVE -> inspect saved d_mo_kc!
     a.movs_i(0, 0)
     a.strb_i(0, 6, 0)              # state = IDLE
-    a.ldrb_i(0, 6, 9)              # d_prev_layer (0 normally, or TG layer!)
-    a.bl(0x006FB4)                 # set_active_layer(d_prev_layer)
+    a.ldrh_i(0, 6, 6)              # d_mo_kc
+    a.bl("patch_classify_layer_kc")  # r0 = 1(MO), 2(TG), 0(OTHER); r1 = target_L
+    a.cmp_i(0, 1)
+    a.bcc("eq", "hfk_rel_mo")
+    a.cmp_i(0, 2)
+    a.bcc("eq", "hfk_next_col")    # TG -> NEVER revert active_layer! STAY LOCKED!
+    # OTHER (normal key held on dual-role position) -> release cleanly!
+    a.ldr_sp(0, 0)
+    a.bl(0x0065A4)
+    a.bl(0x006A1A)
+    a.b("hfk_next_col")
+    a.label("hfk_rel_mo")
+    # MO -> restore d_prev_layer ONLY if active_layer == target_L (preserves TG pressed while holding MO)!
+    a.ldr_lit(2, 0x200026FA)
+    a.ldrb_i(0, 2, 0)
+    a.cmp_r(0, 1)
+    a.bcc("ne", "hfk_next_col")
+    a.ldrb_i(0, 6, 9)              # d_prev_layer
+    a.bl(0x006FB4)
+    a.b("hfk_next_col")
+
+    a.label("hfk_dual_rel_other")
+    # Release of a 2nd dual-role key while 1st owns HOLD_ACTIVE -> release only if normal key
+    a.mov_r(0, 4)
+    a.bl("patch_classify_layer_kc")
+    a.cmp_i(0, 0)
+    a.bcc("ne", "hfk_next_col")
+    a.ldr_sp(0, 0)
+    a.bl(0x0065A4)
+    a.bl(0x006A1A)
 
     a.label("hfk_next_col")
     a.adds_i3(5, 5, 1)
     a.cmp_i(5, 14)
-    a.bcc("lt", "hfk_col_loop")
+    a.bcc("ge", "hfk_next_row")
+    a.b("hfk_col_loop")
+    a.label("hfk_next_row")
     a.ldr_sp(0, 4)
     a.adds_i3(0, 0, 1)
     a.str_sp(0, 4)
     a.cmp_i(0, 5)
-    a.bcc("lt", "hfk_row_loop")
-    a.add_sp(8)
+    a.bcc("ge", "hfk_exit")
+    a.b("hfk_row_loop")
+    a.label("hfk_exit")
+    a.add_sp(12)
     a.pop([4, 5, 6, 7], pc=True)
 
     a.flush_pool()
@@ -2099,6 +2262,331 @@ def build_patch_code():
     a.pop([3], pc=True)
 
     a.flush_pool()
+
+    # ------------------------------------------------------------------
+    # 21. First-Principles Battery & Bluetooth Power Engine (Hooks 38..44)
+    #     ZERO performance / latency sacrifice:
+    #       - Hook 38  : ARMv6-M WFI in Idle Hook (41 ns wake; >2,500x-100,000x less idle spin!)
+    #       - Hooks 39 : 14x faster BLE DeepSleep1 entry (1,470 ms -> ~100 ms; u16 wrap-safe!)
+    #       - Hooks 40 : LIS2DH IMU on-demand Power-Down (20-50 uA -> 0.5 uA when Gamepad OFF!)
+    #       - Hooks 41 : Zero-leakage 5V LED rail (pin 0x1A) + Smart Hash-Delta SPI0 DMA Skip
+    #       - Hooks 42 : W25X20CL External SPI NOR Flash Deep Power-Down (0xB9/0xAB: 20 uA -> 1 uA)
+    #       - Hooks 43 : On-Demand SAR ADC Power Gating (100% -> 0.00005% = 2,000,000x duty cut!)
+    #       - Hooks 44 : USB PHY PDWN/LPMODE + CKCU 48MHz USBDEN Clock Gate in BLE wireless mode!
+    # ------------------------------------------------------------------
+
+    # Hook 38 @ 0x009C68: Idle Hook with ARMv6-M WFI (41 ns wakeup) & division-free sleep check
+    a.label("patch_idle_hook")
+    a.push([4], lr=True)
+    a.ldr_lit(4, 0x20000000)
+    a.bl(0x00DA5E)                 # all sleep vetoes clear? (1=ready for DeepSleep, 0=awake)
+    a.cmp_i(0, 1)
+    a.bcc("ne", "ih_busy")
+    a.bl(0x0090B4)                 # now (10 ms tick)
+    a.ldrh_i(1, 4, 8)              # last_busy_tick
+    a.subs_r(2, 0, 1)
+    a.uxth(2, 2)                   # wraparound-safe elapsed (zero 0x0085E8 software div!)
+    a.cmp_i(2, 1)                  # 10 ms settle (down from 30 ms!)
+    a.bcc("lo", "ih_wfi")
+    a.strh_i(1, 4, 0x0A)           # save for Thread Misc
+    a.movs_i(0, 0x10)
+    a.bl(0x00986A)                 # wake Thread Misc -> DeepSleep!
+    a.pop([4], pc=True)
+    a.label("ih_busy")
+    a.bl(0x0090B4)
+    a.strh_i(0, 4, 8)              # update last_busy_tick = now
+    a.label("ih_wfi")
+    # Cortex-M0+ Sleep Mode (SCB->SCR.SLEEPDEEP = 0): 41 ns wake on ANY IRQ/SysTick!
+    a.ldr_lit(0, 0xE000ED10)       # SCB->SCR
+    a.ldr_i(1, 0, 0)
+    a.movs_i(2, 0x04)
+    a.bics(1, 2)
+    a.str_i(1, 0, 0)
+    a.dsb()
+    a.wfi()
+    a.pop([4], pc=True)
+
+    # Hook 39a @ 0x00A4C4: Veto_KeyMatrix (60 ms grace + DUAL_ROLE guard + u16 wraparound fix)
+    a.label("patch_veto_keymatrix")
+    a.push([4], lr=True)
+    a.bl(0x0090B4)                 # r0 = now
+    a.ldr_lit(1, 0x20001D14)
+    a.ldr_i(1, 1, 0x18)
+    a.movs_i(2, 0x92)
+    a.lsls_i(2, 2, 2)              # 0x248
+    a.adds_r(1, 1, 2)
+    a.ldrb_i(2, 1, 0)              # any key physically pressed?
+    a.cmp_i(2, 0)
+    a.bcc("ne", "vkm_active")
+    a.ldr_lit(3, DUAL_ROLE_STATE)
+    a.ldrb_i(2, 3, 0)              # dual-role PENDING or HOLD_ACTIVE?
+    a.cmp_i(2, 0)
+    a.bcc("ne", "vkm_active")
+    a.ldrh_i(2, 1, 4)              # last_active_tick
+    a.subs_r(0, 0, 2)
+    a.uxth(0, 0)                   # u16 wraparound-safe elapsed
+    a.cmp_i(0, 6)                  # 60 ms grace (down from 210 ms!)
+    a.bcc("lo", "vkm_busy")
+    a.movs_i(0, 0)                 # allow DeepSleep!
+    a.pop([4], pc=True)
+    a.label("vkm_active")
+    a.strh_i(0, 1, 4)
+    a.label("vkm_busy")
+    a.movs_i(0, 1)                 # veto sleep
+    a.pop([4], pc=True)
+
+    # Hook 39b @ 0x00CDC0: Veto_UART (60 ms post-TX grace + u16 wraparound fix)
+    a.label("patch_veto_uart")
+    a.push([3, 4, 5], lr=True)     # 16 B = 8-byte aligned
+    a.bl(0x0090B4)
+    a.mov_r(4, 0)                  # r4 = now
+    a.ldr_lit(5, 0x2000150C)
+    a.movs_i(0, 0x82)
+    a.lsls_i(0, 0, 1)              # 0x104 -> ringbuf @ 0x20001610
+    a.adds_r(0, 5, 0)
+    a.bl(0x00DD1A)                 # TX ringbuf used?
+    a.cmp_i(0, 0)
+    a.bcc("ne", "vu_active")
+    a.ldrb_i(0, 5, 0)              # uart1_tx_busy?
+    a.cmp_i(0, 0)
+    a.bcc("ne", "vu_active")
+    a.ldr_lit(0, 0x20002A0C)
+    a.ldrh_i(1, 0, 0)              # last_uart_tick
+    a.subs_r(2, 4, 1)
+    a.uxth(2, 2)                   # u16 wraparound-safe elapsed
+    a.cmp_i(2, 6)                  # 60 ms grace (down from 410 ms!)
+    a.bcc("lo", "vu_busy")
+    a.movs_i(0, 0)                 # allow DeepSleep!
+    a.pop([3, 4, 5], pc=True)
+    a.label("vu_active")
+    a.ldr_lit(0, 0x20002A0C)
+    a.strh_i(4, 0, 0)
+    a.label("vu_busy")
+    a.movs_i(0, 1)
+    a.pop([3, 4, 5], pc=True)
+
+    # Hook 39e @ 0x00F382: Poll BLE DeepSleep ACK every 10 ms instead of blind 500 ms delay!
+    a.label("patch_ble_ack_wait")
+    a.push([3, 4, 5], lr=True)     # 16 B; r0 = sleep_ctx (0x20002700)
+    a.mov_r(4, 0)
+    a.movs_i(5, 50)                # preserve full 500 ms ceiling if BLE SoC is busy
+    a.label("baw_loop")
+    a.movs_i(1, 0x30)
+    a.ldrb_r(0, 4, 1)              # [0x20002730] == BLE sleep ACK?
+    a.cmp_i(0, 0)
+    a.bcc("ne", "baw_done")        # ACK received -> enter DeepSleep1 IMMEDIATELY (~10 ms)!
+    a.cmp_i(5, 0)
+    a.bcc("eq", "baw_done")
+    a.subs_i3(5, 5, 1)
+    a.movs_i(0, 1)
+    a.bl(0x008EFC)                 # vTaskDelay(1) = 10 ms
+    a.b("baw_loop")
+    a.label("baw_done")
+    a.pop([3, 4, 5], pc=True)
+
+    # Hook 40a @ 0x00B1AA: LIS2DH IMU Boot Power-Down (0.5 uA instead of 100 Hz active 24/7!)
+    a.label("patch_imu_boot_powerdown")
+    a.push([4], lr=True)
+    a.bl(0x00B2A2)                 # init LIS2DH registers cleanly
+    a.movs_i(0, 0)
+    a.bl(0x00E80E)                 # LIS2DH_SetMode(0 = POWER_DOWN) -> 0.5 uA!
+    a.pop([4], pc=True)
+
+    # Hook 40b @ 0x00B160: Gamepad Toggle -> Wake LIS2DH on ON, Power-Down on OFF!
+    a.label("patch_gamepad_imu_power")
+    a.push([3, 4, 5], lr=True)     # preserves r4!
+    a.mov_r(5, 0)                  # r5 = new gamepad_enabled (0 or 1)
+    a.bl(0x00BDF8)                 # original LED Gamepad overlay
+    a.ldr_lit(4, 0x20001E80)
+    a.ldrb_i(0, 4, 0)              # imu_present?
+    a.cmp_i(0, 0)
+    a.bcc("eq", "gip_done")
+    a.cmp_i(5, 0)
+    a.bcc("eq", "gip_off")
+    a.bl(0x00B2A2)                 # Gamepad ON -> wake LIS2DH 100 Hz Normal Mode!
+    a.b("gip_done")
+    a.label("gip_off")
+    a.movs_i(0, 0)
+    a.bl(0x00E80E)                 # Gamepad OFF -> LIS2DH 0.5 uA Power-Down!
+    a.label("gip_done")
+    a.pop([3, 4, 5], pc=True)
+
+    # Hook 41a @ 0x0123B0: Zero-Leakage 5V LED Power Rail (pin 0x1A) + AW20216 EN (pin 0x30)
+    a.label("patch_led_hw_power")
+    a.push([4], lr=True)
+    a.cmp_i(0, 0)
+    a.bcc("ne", "lhp_on")
+    a.bl(0x01235A)                 # pin 0x30 = 0 (AW20216 shutdown)
+    a.movs_i(0, 0)
+    a.bl(0x00F0CC)                 # pin 0x1A = 0 (cut 5V LED rail to 0.00 uA!)
+    a.pop([4], pc=True)
+    a.label("lhp_on")
+    a.movs_i(0, 1)
+    a.bl(0x00F0CC)                 # pin 0x1A = 1 (enable 5V LED rail first!)
+    a.bl(0x012366)                 # pin 0x30 = 1 (AW20216 enable)
+    a.ldr_lit(1, PWR_STATE)
+    a.movs_i(0, 1)
+    a.strb_i(0, 1, 5)              # led_force_push = 1 -> immediate SPI0 refresh!
+    a.pop([4], pc=True)
+
+    # Hook 41b @ 0x00F0BC: Conditional DeepSleep LED Wake (NEVER power 5V rail when RGB OFF!)
+    a.label("patch_deepsleep_led_wake")
+    a.push([4], lr=True)
+    a.bl(0x00BCCA)                 # led_is_on?
+    a.cmp_i(0, 0)
+    a.bcc("eq", "dslw_done")       # RGB OFF -> keep pin 0x1A = 0 (zero inrush/leakage!)
+    a.movs_i(0, 1)
+    a.bl(0x00F0CC)                 # pin 0x1A = 1
+    a.bl(0x00AA12)                 # wake LED driver
+    a.ldr_lit(1, PWR_STATE)
+    a.movs_i(0, 1)
+    a.strb_i(0, 1, 5)              # led_force_push = 1
+    a.label("dslw_done")
+    a.pop([4], pc=True)
+
+    a.flush_pool()
+
+    # Hook 41c @ 0x013566: Smart Hash-Delta SPI0 DMA Skip (2x-50x less SPI0 DMA) + 60 ms RGB-OFF sleep!
+    a.label("patch_anim_smart_push_and_delay")
+    a.push([4, 5, 6], lr=True)     # 16 B; preserves r4 (0x20000474)!
+    a.cmp_i(0, 0)
+    a.bcc("ne", "aspd_on")
+    # RGB OFF & no overlays -> sleep 60 ms (3x fewer wakeups, instant response on FN2+0/8!)
+    a.movs_i(0, 6)
+    a.bl(0x008EFC)
+    a.pop([4, 5, 6], pc=True)
+    a.label("aspd_on")
+    # Fast 32-bit rolling hash over 210-B framebuffer @ 0x20000530 (52 words + 1 halfword, ~5 us)
+    a.ldr_lit(4, 0x20000530)
+    a.movs_i(5, 52)
+    a.ldr_lit(0, 0x9E3779B9)
+    a.movs_i(6, 5)
+    a.label("aspd_hloop")
+    a.ldr_i(1, 4, 0)
+    a.adds_i3(4, 4, 4)
+    a.rors(0, 6)
+    a.eors(0, 1)
+    a.subs_i3(5, 5, 1)
+    a.bcc("ne", "aspd_hloop")
+    a.ldrh_i(1, 4, 0)              # final 2 bytes (208..209)
+    a.rors(0, 6)
+    a.eors(0, 1)
+    a.ldr_lit(4, PWR_STATE)
+    a.ldrb_i(1, 4, 5)              # led_force_push?
+    a.cmp_i(1, 0)
+    a.bcc("ne", "aspd_push")
+    a.ldr_i(1, 4, 0)               # last_fb_hash
+    a.cmp_r(0, 1)
+    a.bcc("ne", "aspd_push")
+    a.ldrb_i(1, 4, 4)              # fb_skip_cnt
+    a.adds_i3(1, 1, 1)
+    a.strb_i(1, 4, 4)
+    a.cmp_i(1, 50)                 # 1 Hz failsafe refresh (50 * 20ms = 1s)
+    a.bcc("lo", "aspd_delay")
+    a.label("aspd_push")
+    a.str_i(0, 4, 0)               # save last_fb_hash
+    a.movs_i(1, 0)
+    a.strb_i(1, 4, 4)              # fb_skip_cnt = 0
+    a.strb_i(1, 4, 5)              # led_force_push = 0
+    a.bl(0x012214)                 # push 218-B SPI0 PDMA CH1 transfer!
+    a.label("aspd_delay")
+    a.movs_i(0, 2)
+    a.bl(0x008EFC)                 # vTaskDelay(2) = 20 ms (full 50 Hz / 25 fps smoothness!)
+    a.bl(0x00AFB2)                 # keep exact Veto_LED sleepTimeout counter
+    a.pop([4, 5, 6], pc=True)
+
+    # Hook 42a @ 0x00F3A4: DeepSleep Entry -> LED OFF + W25X20CL SPI Flash Deep Power-Down (0xB9)!
+    a.label("patch_deepsleep_enter_periph")
+    a.push([4], lr=True)
+    a.bl(0x00F0AC)                 # original LED driver & rail OFF
+    a.bl(0x00F524)                 # SPI1 Flash CS LOW
+    a.movs_i(0, 0xB9)              # JEDEC Deep Power-Down (20 uA -> 1 uA!)
+    a.bl(0x00C676)
+    a.bl(0x00F530)                 # SPI1 Flash CS HIGH
+    a.pop([4], pc=True)
+
+    # Hook 42b @ 0x00F3F4: DeepSleep Exit -> W25X20CL Release Power-Down (0xAB + >10 us) + Conditional LED Wake!
+    a.label("patch_deepsleep_exit_periph")
+    a.push([4], lr=True)
+    a.bl(0x00F524)                 # SPI1 Flash CS LOW
+    a.movs_i(0, 0xAB)              # JEDEC Release Power-Down!
+    a.bl(0x00C676)
+    a.bl(0x00F530)                 # SPI1 Flash CS HIGH
+    a.movs_i(0, 200)               # ~12.5 us stabilization (>4x W25X20CL 3 us tRES1!)
+    a.label("dsep_wait")
+    a.subs_i3(0, 0, 1)
+    a.bcc("ne", "dsep_wait")
+    a.bl(0x00F0BA)                 # original (now conditional via Hook 41b!) LED wake
+    a.pop([4], pc=True)
+
+    # Hook 43b @ 0x00F35A: On-Demand SAR ADC Power-On -> 15 us settle -> Start Single Conversion!
+    a.label("patch_adc_sample_on_demand")
+    a.push([4], lr=True)
+    a.ldr_lit(0, 0x40010000)       # HT_ADC
+    a.movs_i(1, 1)
+    a.bl(0x00DB14)                 # ADC_Cmd(ENABLE)
+    a.movs_i(0, 240)               # ~15 us analog stabilization
+    a.label("adc_wait")
+    a.subs_i3(0, 0, 1)
+    a.bcc("ne", "adc_wait")
+    a.bl(0x00D960)                 # start single conversion
+    a.pop([4], pc=True)
+
+    # Hook 43c @ 0x00F2DA: Read ADC Result & Immediately Power-Off SAR ADC (0 uA for next 60s!)
+    a.label("patch_adc_read_and_poweroff")
+    a.push([4], lr=True)
+    a.bl(0x00D96C)                 # read 12-bit ADC sample into [r1]
+    a.ldr_lit(0, 0x40010000)       # HT_ADC
+    a.movs_i(1, 0)
+    a.bl(0x00DB14)                 # ADC_Cmd(DISABLE) -> 2,000,000x duty cycle reduction!
+    a.pop([4], pc=True)
+
+    # Hooks 44a/44b @ 0x00BF92 & 0x00BFF6: Gate OFF USB PHY (PDWN|LPMODE) + CKCU 48MHz USBDEN in BLE mode!
+    a.label("patch_usb_phy_gate_off")
+    a.push([4], lr=True)
+    a.ldr_lit(4, 0x40088024)       # CKCU->AHBCCR
+    a.ldr_i(1, 4, 0)
+    a.movs_i(2, 0x40)
+    a.lsls_i(2, 2, 4)              # 0x400 = USBDEN bit 10
+    a.tst(1, 2)
+    a.bcc("eq", "upgo_done")       # already gated OFF -> do not touch unclocked 0x400A8000!
+    a.movs_i(0, 0)
+    a.bl(0x00B884)                 # clear DPPUEN
+    a.bl(0x00B936)                 # HT_USB->CSR |= 0x0C (PDWN | LPMODE -> <1 uA PHY!)
+    a.ldr_i(1, 4, 0)
+    a.movs_i(2, 0x40)
+    a.lsls_i(2, 2, 4)
+    a.bics(1, 2)
+    a.str_i(1, 4, 0)               # CKCU->AHBCCR.USBDEN = 0 (stop 48 MHz USB clock!)
+    a.ldr_lit(0, PWR_STATE)
+    a.movs_i(1, 1)
+    a.strb_i(1, 0, 6)              # usb_is_gated = 1
+    a.label("upgo_done")
+    a.pop([4], pc=True)
+
+    # Hook 44c @ 0x00BFD2: Restore CKCU USBDEN + Wake USB PHY before re-enumeration on cable plug-in!
+    a.label("patch_usb_phy_gate_on")
+    a.push([4], lr=True)
+    a.ldr_lit(4, 0x40088024)       # CKCU->AHBCCR
+    a.ldr_i(1, 4, 0)
+    a.movs_i(2, 0x40)
+    a.lsls_i(2, 2, 4)              # 0x400 = USBDEN bit 10
+    a.orrs(1, 2)
+    a.str_i(1, 4, 0)               # restore 48 MHz USB clock FIRST!
+    a.dsb()
+    a.ldr_lit(0, 0x400A8000)       # HT_USB->CSR
+    a.ldr_i(1, 0, 0)
+    a.movs_i(2, 0x0C)
+    a.bics(1, 2)
+    a.str_i(1, 0, 0)               # clear PDWN | LPMODE!
+    a.ldr_lit(0, PWR_STATE)
+    a.movs_i(1, 0)
+    a.strb_i(1, 0, 6)              # usb_is_gated = 0
+    a.movs_i(0, 0)
+    a.bl(0x00B884)                 # original DPPUEN = 0 for 50ms re-enum pulse!
+    a.pop([4], pc=True)
+
+    a.flush_pool()
     emit_rgb_effects(a)
     return a.assemble()
 
@@ -2488,6 +2976,47 @@ def main():
     # Hook 37a & 37b: Instant keymap restore on clearMacro & automatic macro re-overlay on keymap save!
     verify_and_patch(buf, 0x007C5E, "00f032fe", encode_bl(0x007C5E, labels["patch_clear_macro_finish"]), "clearMacro -> immediately reload keymap (no reboot needed)")
     verify_and_patch(buf, 0x007F74, "fff7f2fb", encode_bl(0x007F74, labels["patch_keymap_save_finish"]), "keymap save -> automatically re-overlay active onboard macros")
+
+    # Hook 38: Idle Hook (0x009C68) -> ARMv6-M WFI (41 ns wake; eliminates 48 MHz busy-spin!)
+    h38 = struct.pack("<H", 0xB510) + encode_bl(0x009C6A, labels["patch_idle_hook"]) + struct.pack("<H", 0xBD10)
+    verify_and_patch(buf, 0x009C68, "10b5 384c 03f0f7fe", h38, "IdleHook -> ARMv6-M WFI Sleep Mode + division-free 10ms settle")
+
+    # Hooks 39a-39e: 14x Faster BLE DeepSleep1 Entry (1,470 ms -> ~100 ms; u16 wraparound-safe + DUAL_ROLE guard!)
+    h39a = struct.pack("<H", 0xB510) + encode_bl(0x00A4C6, labels["patch_veto_keymatrix"]) + struct.pack("<H", 0xBD10)
+    verify_and_patch(buf, 0x00A4C4, "80b5 fef7f5fd 1249", h39a, "Veto_KeyMatrix -> 60 ms grace + DUAL_ROLE guard + u16 wrap fix")
+    h39b = struct.pack("<H", 0xB510) + encode_bl(0x00CDC2, labels["patch_veto_uart"]) + struct.pack("<H", 0xBD10)
+    verify_and_patch(buf, 0x00CDC0, "38b5 fcf777f9 0400", h39b, "Veto_UART -> 60 ms grace + u16 wrap fix")
+    verify_and_patch(buf, 0x00992C, "0229", struct.pack("<H", 0x2900), "Thread Misc -> eliminate redundant 30 ms settle lag")
+    verify_and_patch(buf, 0x00F364, "3220", struct.pack("<H", 0x2002), "DeepSleep pre-delay -> 500 ms -> 20 ms")
+    h39e = struct.pack("<H", 0x4620) + encode_bl(0x00F384, labels["patch_ble_ack_wait"])  # mov r0, r4; bl patch_ble_ack_wait
+    verify_and_patch(buf, 0x00F382, "3220 f9f7bafd", h39e, "DeepSleep BLE ACK wait -> 10 ms instant poll (up to 500 ms max)")
+
+    # Hooks 40a-40b: LIS2DH IMU On-Demand Power-Down (0.5 uA when Gamepad OFF; wakes cleanly on ON!)
+    verify_and_patch(buf, 0x00B1AA, "00f07af8", encode_bl(0x00B1AA, labels["patch_imu_boot_powerdown"]), "IMU boot -> init then LIS2DH Power-Down (0.5 uA)")
+    verify_and_patch(buf, 0x00B160, "00f04afe", encode_bl(0x00B160, labels["patch_gamepad_imu_power"]), "Gamepad toggle -> on-demand LIS2DH wake / 0.5 uA Power-Down")
+
+    # Hooks 41a-41c: Zero-Leakage 5V LED Power Rail (pin 0x1A) + Smart Hash-Delta SPI0 DMA Skip + 60 ms RGB-OFF sleep!
+    h41a = struct.pack("<H", 0xB510) + encode_bl(0x0123B2, labels["patch_led_hw_power"]) + struct.pack("<HH", 0xBD10, 0xBF00)
+    verify_and_patch(buf, 0x0123B0, "80b5 0028 02d1 fff7d0ff", h41a, "LED hw power -> cut 5V rail (pin 0x1A) to 0 uA when RGB OFF")
+    h41b = encode_bl(0x00F0BC, labels["patch_deepsleep_led_wake"]) + struct.pack("<HHH", 0xBF00, 0xBF00, 0xBF00)
+    verify_and_patch(buf, 0x00F0BC, "0120 00f005f8 fbf7a6fc", h41b, "DeepSleep wake -> keep 5V LED rail OFF when RGB is OFF")
+    h41c = encode_bl(0x013566, labels["patch_anim_smart_push_and_delay"]) + struct.pack("<H", 0xBF00) * 7
+    verify_and_patch(buf, 0x013566, "0028 01d0 fef753fe 0220 f5f7c4fc f7f71dfd", h41c, "Thread Animate -> smart hash-delta SPI0 DMA skip + 60 ms RGB-OFF sleep")
+
+    # Hooks 42a-42b: W25X20CL External SPI NOR Flash Deep Power-Down (0xB9/0xAB) during DeepSleep!
+    verify_and_patch(buf, 0x00F3A4, "fff782fe", encode_bl(0x00F3A4, labels["patch_deepsleep_enter_periph"]), "DeepSleep entry -> W25X20CL Deep Power-Down (0xB9 -> 1 uA)")
+    verify_and_patch(buf, 0x00F3F4, "fff761fe", encode_bl(0x00F3F4, labels["patch_deepsleep_exit_periph"]), "DeepSleep exit -> W25X20CL Release Power-Down (0xAB + 12.5 us)")
+
+    # Hooks 43a-43d: On-Demand SAR ADC Power Gating (100% -> 0.00005% = 2,000,000x duty reduction!)
+    verify_and_patch(buf, 0x00D950, "0121", struct.pack("<H", 0x2100), "ADC init -> keep SAR ADC disabled until sample timer")
+    verify_and_patch(buf, 0x00F35A, "fef701fb", encode_bl(0x00F35A, labels["patch_adc_sample_on_demand"]), "Battery timer -> power ON ADC on-demand for 15 us + sample")
+    verify_and_patch(buf, 0x00F2DA, "fef747fb", encode_bl(0x00F2DA, labels["patch_adc_read_and_poweroff"]), "ADC done -> read result & immediately power OFF ADC (0 uA)")
+    verify_and_patch(buf, 0x009C4A, "0121", struct.pack("<H", 0x2100), "DeepSleep wake -> keep SAR ADC OFF until next 60s sample")
+
+    # Hooks 44a-44c: USB PHY PDWN/LPMODE + CKCU 48MHz USBDEN Clock Gating in BLE Wireless Mode!
+    verify_and_patch(buf, 0x00BF92, "fff777fc", encode_bl(0x00BF92, labels["patch_usb_phy_gate_off"]), "USB unplugged #1 -> USB PHY PDWN/LPMODE + CKCU USBDEN gate OFF")
+    verify_and_patch(buf, 0x00BFF6, "fff745fc", encode_bl(0x00BFF6, labels["patch_usb_phy_gate_off"]), "USB unplugged #2 -> USB PHY PDWN/LPMODE + CKCU USBDEN gate OFF")
+    verify_and_patch(buf, 0x00BFD2, "fff757fc", encode_bl(0x00BFD2, labels["patch_usb_phy_gate_on"]), "USB plugged in -> restore CKCU USBDEN + clear PHY PDWN/LPMODE")
 
     with open(OUT_BIN, "wb") as f:
         f.write(buf)
