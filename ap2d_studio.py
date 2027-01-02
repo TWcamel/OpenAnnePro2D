@@ -490,7 +490,7 @@ class AnnePro2DDevice:
     def __init__(self, dev_path, version=0x12):
         self.dev_path = dev_path
         self.version = version
-        self.mod_version = None  # "v7.0", "v6.1", "v6", or None for stock and v5
+        self.mod_version = None  # "v8.0", "v7.0", "v6.1", "v6", or None for stock and v5
         self.sync_id = 1
         self.fd = os.open(dev_path, os.O_RDWR | os.O_NONBLOCK)
 
@@ -1108,7 +1108,7 @@ input[type=text]{background:var(--bg);color:var(--text);border:1px solid var(--b
           IAP Bootloader (<code>0x0000–0x3DFF</code>) 絕不更動，按住 <b>Esc</b> 重插 USB 隨時可還原原廠 3.08。
         </div>
         <div style="display:flex;flex-direction:column;gap:8px">
-          <button class="primary" onclick="flashFw('patched')">⚡ Flash v7.0 · 11-Layer + Creative RGB Firmware</button>
+          <button class="primary" onclick="flashFw('patched')">⚡ Flash v8.0 · 11-Layer + Creative RGB Firmware</button>
           <button class="danger" onclick="flashFw('stock')">🛡️ Restore Official Stock 3.08 Firmware</button>
         </div>
         <div id="logBoxRgb" class="log">Ready. Click any key in the simulator above to see reactive lighting!</div>
@@ -1751,7 +1751,7 @@ function importJson(ev){
 }
 
 async function flashFw(target){
-  const label = target === 'stock' ? 'OFFICIAL STOCK 3.08' : 'OpenAnnePro2D v7.0 (3.08)';
+  const label = target === 'stock' ? 'OFFICIAL STOCK 3.08' : 'OpenAnnePro2D v8.0 (3.08)';
   if (!confirm(`Flash ${label} firmware to AnnePro 2D?\n\nConfirm wireless switch is OFF and USB is connected.`)) return;
   log(`Starting IAP flash (${label})...`);
   const res = await fetch('/api/flash', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target})});

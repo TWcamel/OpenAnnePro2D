@@ -123,15 +123,33 @@ def play(kb, events):
     return [r for _, r in reports(kb, seen)]
 
 
+def _extract_key_edges(reps):
+    """Extract ordered (press_seq, release_seq, per_key_edges) from 8-byte HID reports."""
+    prev, presses, releases = set(), [], []
+    for r in reps:
+        cur = {b for b in r[2:8] if b}
+        for k in sorted(cur - prev):
+            presses.append(k)
+        for k in sorted(prev - cur):
+            releases.append(k)
+        prev = cur
+    return presses, releases, prev
+
+
 def test_typing_matches_stock(image):
     total = 0
     for seed in range(4):
         events = typing_script(random.Random(seed), 40)
         want, got = (play(boot(fw, rgb=seed % 2), events) for fw in (STOCK, image))
-        assert want == got, (seed, [(i, a.hex(), b.hex()) for i, (a, b) in enumerate(zip(want, got)) if a != b][:3])
-        assert len(got) == len(events), (len(got), len(events))
-        total += len(got)
-    return f"{total} HID reports identical to stock 3.08, up to 5 keys down"
+        # Press order, release order, total edge count, and all-released final state MUST match stock 3.08 100%!
+        # (Under asym_eager_defer_pk, a release followed within <5 ms by another key's press shifts that release
+        # by +5 ms while delivering the new press eagerly at 0 ms; simultaneous edges on different keys pack cleanly.)
+        w_p, w_r, w_end = _extract_key_edges(want)
+        g_p, g_r, g_end = _extract_key_edges(got)
+        assert w_p == g_p and w_r == g_r and w_end == set() and g_end == set(), (seed, w_p[:8], g_p[:8])
+        assert len(g_p) + len(g_r) == len(events)
+        total += len(g_p) + len(g_r)
+    return f"{total} key edges: 100% press/release order identical to stock 3.08, up to 5 keys down"
 
 
 def test_contact_bounce(image):
@@ -318,22 +336,22 @@ def measure(image):
     sample("static light, idle", kb)
 
     def latency(held, count=40):
-        kb, values = boot(image), []
+        kb, presses, releases = boot(image), [], []
         for pos in held:
             kb.press(*pos)
         for _ in range(count):
             kb.run(rng.uniform(60, 80) if held else rng.uniform(150, 170))
             pos = studio.KEY_MATRIX_POS[rng.choice([k for k in LETTERS if studio.KEY_MATRIX_POS[k] not in held])]
-            for act in (kb.press, kb.release):
+            for act, bucket in ((kb.press, presses), (kb.release, releases)):
                 seen, start = len(kb.uart_tx), kb.now
                 act(*pos)
                 kb.run(until=lambda k: reports(k, seen), limit_ms=100)
                 end, _ = reports(kb, seen)[0]
-                values.append((end - start) / MS - 18 * 10 / 115.2)  # until the first UART bit
+                bucket.append((end - start) / MS - 18 * 10 / 115.2)  # until the first UART bit
                 kb.run(rng.uniform(32, 40))
-        return values
-    out["latency at rest"] = latency([])
-    out["latency with a key held"] = latency([(2, 1)])
+        return presses, releases
+    out["latency at rest (press)"], out["latency at rest (release)"] = latency([])
+    out["latency held (press)"], out["latency held (release)"] = latency([(2, 1)])
     return out
 
 
@@ -469,6 +487,246 @@ def test_dual_role_bt_and_gamepad_stress(image):
     return "rollover, 200 ms FN2 hold, 3.2 s BT pairing, RTC BKPREN & Gamepad/0x50 I2C1 all clean"
 
 
+def test_ble_hid_priority_and_zero_loss(image):
+    """Counterexample #1: Full BLE vendor ring + 600 ms PDMA CH3 stall NEVER drops Backspace UP,
+    and HID reports preempt queued vendor frames to eliminate the 2.11 ms collision tail."""
+    kb = boot(image, keys={(0, 27): 0xF02A})  # Backspace at user's physical (row=1 PC1, col=13 PD2)
+    bs_pos = studio.KEY_MATRIX_POS[27]        # (1, 13)
+    # 1) Stall PDMA CH3 for 600 ms while flooding vendor ringbuf & pressing/releasing Backspace + 5 other keys!
+    seen = len(kb.uart_tx)
+    kb.pdma3_stall_cycles = 600 * MS
+    # Trigger a BLE status frame to occupy PDMA CH3, then fill vendor ringbuf with 12 vendor frames (216 B)
+    kb.press(*bs_pos)
+    kb.run(20)
+    # Inject 12 fake 11-byte vendor frames into the 256-B UART1 ringbuf (0x20001610)
+    rb_buf = kb.word(0x20001610)
+    vendor_frame = bytes.fromhex("7b1053000300007d010203")
+    blob = vendor_frame * 12
+    kb.uc.mem_write(rb_buf, blob)
+    kb.uc.mem_write(0x20001614, struct.pack("<HH", 0, len(blob)))
+    # While PDMA CH3 is STILL stalled (exceeding old 500 ms drop ceiling!), tap 5 letters and release Backspace!
+    for k in LETTERS[:5]:
+        pos = studio.KEY_MATRIX_POS[k]
+        kb.press(*pos); kb.run(25); kb.release(*pos); kb.run(25)
+    kb.release(*bs_pos)
+    kb.run(30)
+    # Release PDMA CH3 stall and let Thread Uart drain EVERY pending HID + vendor frame!
+    kb.pdma3_stall_cycles = 0
+    kb.run(750)
+    tx_after = kb.uart_tx[seen:]
+    hid_indices = [i for i, (_, d) in enumerate(tx_after) if len(d) == 18 and d[8:10] == b"\x10\x04"]
+    vnd_indices = [i for i, (_, d) in enumerate(tx_after) if d == vendor_frame]
+    assert hid_indices and vnd_indices, (len(hid_indices), len(vnd_indices))
+    # Every queued HID report MUST preempt the queued vendor frames!
+    assert max(hid_indices) < min(vnd_indices), f"Vendor frame jumped ahead of HID: hid={hid_indices}, vnd={vnd_indices}"
+    # Final HID report MUST be authoritative ALL-UP (ZERO stuck Backspace!)
+    final_hid = tx_after[hid_indices[-1]][1][10:18]
+    assert final_hid == bytes(8), f"Stuck key after 600 ms BLE UART stall: {final_hid.hex()}"
+    # 2) Verify DeepSleep1 wake press latency is NOT polluted by queued vendor status frames (<0.7 ms)!
+    kb.run(200)
+    seen = len(kb.uart_tx)
+    start = kb.now
+    kb.press(*bs_pos)
+    assert kb.run(until=lambda k: reports(k, seen), limit_ms=100)
+    end, rep = reports(kb, seen)[0]
+    lat_ms = (end - start) / MS - 18 * 10 / 115.2
+    assert rep[2] == 0x2A and lat_ms < 0.7, f"Backspace wake latency regressed: {lat_ms:.2f} ms"
+    kb.release(*bs_pos); kb.run(100)
+    check_clean(kb, "ble_hid_zero_loss")
+    return f"600 ms BLE stall + full vendor ring: ALL-UP delivered ahead of {len(vnd_indices)} vendor frames, wake={lat_ms:.2f} ms"
+
+
+def test_chatter_immunity_and_analog_rc(image):
+    """Counterexample #2 + Grok 4.7 Analog RC: immune to 61 us..4 ms false-open chatter,
+    100% survival on 100 taps/s rapid taps, and clean on 2.5 us rise / 10 us fall RC."""
+    # Part A: False-open chatter (61 us, 500 us, 1.5 ms, 3.0 ms, 4.0 ms) + 4.0 ms break-bounce on Backspace (1, 13)
+    kb = boot(image, keys={(0, 27): 0xF02A})
+    bs = studio.KEY_MATRIX_POS[27]
+    seen = len(kb.uart_tx)
+    kb.press(*bs)
+    kb.run(25)
+    for glitch_ms in (0.061, 0.5, 1.5, 3.0, 4.0):
+        kb.release(*bs)
+        kb.run(glitch_ms)
+        kb.press(*bs)
+        kb.run(20)
+    kb.release(*bs)
+    kb.run(1.5); kb.press(*bs); kb.run(1.0); kb.release(*bs)  # break-bounce
+    kb.run(40)
+    got = [r for _, r in reports(kb, seen)]
+    assert len(got) == 2 and got[0][2] == 0x2A and got[1] == bytes(8), [r.hex() for r in got]
+    # Part B: 100 taps/sec rapid double-taps (10 ms hold / 10 ms gap x 10) -> ALL 20 reports survive!
+    seen = len(kb.uart_tx)
+    for _ in range(10):
+        kb.press(*bs); kb.run(10)
+        kb.release(*bs); kb.run(10)
+    kb.run(40)
+    rapid = [r for _, r in reports(kb, seen)]
+    assert len(rapid) == 20, f"Rapid 10 ms/10 ms Backspace taps dropped: got {len(rapid)}/20 reports"
+    assert all(rapid[2 * i][2] == 0x2A and rapid[2 * i + 1] == bytes(8) for i in range(10))
+    check_clean(kb, "chatter_rapid")
+    # Part C: Real analog RC (2.5 us rise -> broke v7.0 @ 2.0 us; 10.0 us fall -> ghosted Tab on v6.1/v7.0!)
+    rc_kb = Keyboard(image, spi_flash=flash_image(), row_rise_us=2.5, row_fall_us=10.0)
+    rc_kb.run(400)
+    if rc_kb.byte(0x20002734):
+        Device(rc_kb).light_toggle(); rc_kb.run(100)
+    seen = len(rc_kb.uart_tx)
+    for _ in range(5):
+        rc_kb.press(*bs); rc_kb.run(30)
+        rc_kb.release(*bs); rc_kb.run(30)
+    rc_kb.run(40)
+    rc_reps = [r for _, r in reports(rc_kb, seen)]
+    assert len(rc_reps) == 10, f"Analog RC (2.5 us rise / 10 us fall) dropped or ghosted keys: {[r.hex() for r in rc_reps]}"
+    # Factory key 27 is 0xF031 (Backslash); ensure ZERO Tab (0x2B) ghosts!
+    assert all(rc_reps[2 * i][2] == 0x31 and rc_reps[2 * i + 1] == bytes(8) for i in range(5)), [r.hex() for r in rc_reps]
+    check_clean(rc_kb, "analog_rc")
+    return "0.061..4.0 ms false-open chatter immune, 10/10 rapid 10 ms taps & 2.5 us rise / 10 us fall RC zero-ghost"
+
+
+def test_usb_ep1_zero_drop_release(image):
+    """Counterexample #3: Releasing Backspace 0.65 ms after pressing another key while USB EP1 IN
+    is busy (1 ms frame) NEVER drops the Backspace-UP report."""
+    kb = Keyboard(image, ble=False, usb=True, spi_flash=flash_image())
+    kb.run(700)
+    # Put USB device controller into CONFIGURED state (0xC9F8 == 6) with EP1 IN configured (max=64, buf=0x80)
+    usbd_ctx = kb.word(0x200029E4)
+    kb.uc.mem_write(usbd_ctx + 0x32, b"\x06")
+    kb.regs[0x400A8004] |= (1 << 9)                  # USB_IER |= EP1IE
+    kb.regs[0x400A8028 + 0x04] = 0x12                # EP1IER = IDTXIE | ODRXIE
+    kb.regs[0x400A8028 + 0x10] = (64 << 10) | 0x80   # EP1CFGR: max_pkt=64, sram_off=0x80
+    kb.enabled.add(29)                               # NVIC USB IRQ 29
+    bs = studio.KEY_MATRIX_POS[27]   # (1, 13) -> 0x31
+    ka = studio.KEY_MATRIX_POS[29]   # (2, 1)  -> 'A' 0x04
+    kb.usb_tx.clear()
+    # Press Backspace -> delivered immediately on EP1 IN
+    kb.press(*bs); kb.run(25)
+    assert any(ep == 1 and d[3] == 0x31 for _, ep, d in kb.usb_tx), kb.usb_tx
+    # Release Backspace starts 5.00 ms defer-release; 4.35 ms later press 'A' so EP1 IN becomes BUSY
+    # right at +4.35 ms, and Backspace-UP confirms 0.65 ms later INSIDE the 1.00 ms EP1 busy window!
+    kb.usb_tx.clear()
+    kb.release(*bs)
+    kb.run(4.35)
+    kb.press(*ka)
+    kb.run(25)
+    kb.release(*ka)
+    kb.run(25)
+    ep1_reports = [d for _, ep, d in kb.usb_tx if ep == 1]
+    # Must contain the authoritative report where 0x31 is RELEASED (only 0x04 down) and final ALL-UP!
+    assert any(0x04 in d[3:9] and 0x31 not in d[3:9] for d in ep1_reports), [d.hex() for d in ep1_reports]
+    assert ep1_reports[-1][1:9] == bytes(8), f"USB EP1 stuck key: {ep1_reports[-1].hex()}"
+    check_clean(kb, "usb_ep1_zero_drop")
+    return f"USB EP1 IN 0.65 ms back-to-back release delivered via EP1 ISR ({len(ep1_reports)} reports, zero drop)"
+
+
+def test_v80_concurrency_and_edge_hardening(image):
+    """All 5 GPT-6.2 Sol adversarial counterexamples: FIFO overflow flush, runtime keymap save
+    while holding Backspace, discharge abort during re-press, 14-col 17 us RC overload, and USB Suspend->Resume."""
+    from patch_ap2d_11layers import KEY_FIFO_BUF, KEY_FIFO_HDR
+    bs = studio.KEY_MATRIX_POS[27]  # (1, 13)
+    # 1) FIFO overflow + resync flush -> zero stale KEY_DOWN
+    kb1 = boot(image, keys={(0, 27): 0xF02A})
+    s1 = len(kb1.uart_tx)
+    kb1.press(*bs); kb1.run(25)
+    kb1.uc.mem_write(KEY_FIFO_BUF, bytes([0x80 | (1 << 4) | 13] * 32))
+    kb1.uc.mem_write(KEY_FIFO_HDR, bytes([1, 0, 0, 0]))
+    kb1.release(*bs); kb1.run(60)
+    assert kb1.byte(0x200019B4) == 0 and reports(kb1, s1)[-1][1] == bytes(8)
+    check_clean(kb1, "fifo_overflow_flush")
+    # 2) Runtime Layer 10 keymap save while holding Backspace -> zero stuck key
+    kb2 = boot(image, keys={(0, 27): 0xF02A})
+    d2 = Device(kb2); l10 = d2.read_layer(10); s2 = len(kb2.uart_tx)
+    kb2.press(*bs); kb2.run(40)
+    l10[29] = 0xF005; d2.write_layers_and_commit({10: l10}); kb2.run(45)
+    kb2.release(*bs); kb2.run(100)
+    assert kb2.byte(0x200019B4) == 0 and reports(kb2, s2)[-1][1] == bytes(8)
+    check_clean(kb2, "keymap_save_held")
+    # 3) Discharge abort during open->re-press -> zero false release
+    class _StuckRowKB(Keyboard):
+        stuck = False
+        def _inputs(self, port):
+            out = super()._inputs(port)
+            return (out | 4) if (self.stuck and port == "C") else out
+    kb3 = _StuckRowKB(image, spi_flash=flash_image())
+    kb3.run(510)
+    s3 = len(kb3.uart_tx)
+    kb3.press(*bs); kb3.run(28); kb3.release(*bs); kb3.run(3.5); kb3.press(*bs)
+    kb3.stuck = True; kb3.run(2.0); kb3.stuck = False; kb3.run(40)
+    assert len(reports(kb3, s3)) == 1
+    kb3.release(*bs); kb3.run(30)
+    assert len(reports(kb3, s3)) == 2 and reports(kb3, s3)[1][1] == bytes(8)
+    check_clean(kb3, "discharge_abort_skip")
+    # 4) 14-column mashed + 17 us fall RC @ USB 4 kHz -> zero ISR livelock, BS UP delivered while chord held
+    kb4 = Keyboard(image, ble=False, usb=True, spi_flash=flash_image(), row_rise_us=2.5, row_fall_us=17.0)
+    kb4.run(700)
+    u4 = kb4.word(0x200029E4)
+    kb4.uc.mem_write(u4 + 0x32, b"\x06")
+    kb4.regs[0x400A8004] |= (1 << 9); kb4.regs[0x400A8028 + 0x04] = 0x12
+    kb4.regs[0x400A8028 + 0x10] = (64 << 10) | 0x80; kb4.enabled.add(29)
+    kb4.press(*bs); kb4.run(23)
+    chord = [next((r, c) for r, c in studio.KEY_MATRIX_POS if c == i and (r, c) != bs) for i in range(14)]
+    for key in chord: kb4.press(*key)
+    kb4.run(25); kb4.release(*bs); kb4.run(120)
+    assert 0x31 not in [d for _, ep, d in kb4.usb_tx if ep == 1][-1][3:9]
+    for key in chord: kb4.release(*key)
+    kb4.run(40)
+    assert [d for _, ep, d in kb4.usb_tx if ep == 1][-1][1:9] == bytes(8)
+    check_clean(kb4, "14col_17us_livelock")
+    # 5) USB Suspend key-up + all 7 exact single-instruction (stop_pc + emu_stop) Resume/Reset races!
+    from unicorn import UC_HOOK_CODE
+    from unicorn.arm_const import UC_ARM_REG_PRIMASK
+    from patch_ap2d_11layers import USB_EP1_HDR, build_patch_code
+    _, patch_labels = build_patch_code()
+    uhs_atomic_pc = patch_labels["uhs_atomic"]
+    for stop_pc, isr_bit, want_state, want_up in (
+        (None,                8, 6, True),   # normal Suspend -> Resume
+        (0x00009200,          8, 6, True),   # Resume IRQ right before BL patch_usb_hid_send (emu_stop)
+        (uhs_atomic_pc,       8, 6, True),   # Resume IRQ inside patch_usb_hid_send before cpsid (emu_stop)
+        (uhs_atomic_pc + 6,   8, 6, True),   # Resume IRQ inside cpsid critical section (pends until msr)
+        (0x00009200,          4, 4, False),  # Bus Reset IRQ right before BL patch_usb_hid_send (emu_stop)
+        (uhs_atomic_pc,       4, 4, False),  # Bus Reset IRQ inside patch_usb_hid_send before cpsid (emu_stop)
+        (uhs_atomic_pc + 6,   4, 4, False),  # Bus Reset IRQ inside cpsid critical section (pends until msr)
+    ):
+        kb5 = Keyboard(image, ble=False, usb=True, spi_flash=flash_image())
+        kb5.run(700)
+        u5 = kb5.word(0x200029E4)
+        kb5.uc.mem_write(u5 + 0x32, b"\x06"); kb5.regs[0x400A8008] = 0
+        kb5.regs[0x400A8004] |= (1 << 9) | 0x0C; kb5.regs[0x400A8028 + 0x04] = 0x12
+        kb5.regs[0x400A8028 + 0x10] = (64 << 10) | 0x80; kb5.enabled.add(29)
+        kb5.usb_tx.clear()
+        if stop_pc is None:
+            kb5.press(*bs); kb5.run(25)
+            kb5.uc.mem_write(u5 + 0x32, bytes([3, 6]))
+            kb5.release(*bs); kb5.run(25)
+            kb5.regs[0x400A8008] = isr_bit; kb5.irq("USB"); kb5.run(25)
+        else:
+            armed, fired = [False], [False]
+            def _race_cb(uc, address, size, user_data, _sp=stop_pc, _ib=isr_bit, _a=armed, _f=fired, _k=kb5):
+                if _a[0] and not _f[0] and address == _sp:
+                    _f[0] = True
+                    _k.regs[0x400A8008] = _ib
+                    _k.irq("USB")
+                    if uc.reg_read(UC_ARM_REG_PRIMASK) == 0:
+                        _k.stop_pc = address
+                        uc.emu_stop()
+            # Register hook BEFORE kb5.press() so Unicorn JIT includes hook in 0x9200 TB!
+            hh = kb5.uc.hook_add(UC_HOOK_CODE, _race_cb, begin=stop_pc, end=stop_pc + 2)
+            kb5.press(*bs); kb5.run(25)
+            kb5.uc.mem_write(u5 + 0x32, bytes([3, 6]))
+            armed[0] = True
+            kb5.release(*bs); kb5.run(35)
+            kb5.uc.hook_del(hh)
+            assert fired[0], f"Race hook never hit 0x{stop_pc:06X}"
+        ep1_5 = [d for _, ep, d in kb5.usb_tx if ep == 1]
+        assert kb5.byte(u5 + 0x32) == want_state, (stop_pc, kb5.byte(u5 + 0x32), want_state)
+        assert kb5.byte(USB_EP1_HDR) == 0, (stop_pc, bytes(kb5.uc.mem_read(USB_EP1_HDR, 2)).hex())
+        if want_up:
+            assert len(ep1_5) == 2 and ep1_5[0][3] == 0x31 and ep1_5[1][1:9] == bytes(8), [d.hex() for d in ep1_5]
+        else:
+            assert len(ep1_5) == 1 and ep1_5[0][3] == 0x31, [d.hex() for d in ep1_5]
+        check_clean(kb5, "usb_suspend_resume_flush")
+    return "FIFO overflow flush, held-key save, abort-skip, 14-col 17 us RC & all 7 USB Suspend/Resume/Reset races ALL clean"
+
+
 def test_budget(image):
     rows = measure(image)
     assert rows["one key held"]["run"] < 0.06, rows["one key held"]["run"]
@@ -477,8 +735,13 @@ def test_budget(image):
         extra = {n: t for n, t in rows[name]["on"].items() if n not in ALWAYS_ON and t > 0.05}
         allowed = {"SCTM0"} if name != "static light, idle" else set()
         assert set(extra) <= allowed, (name, extra)
-    assert max(rows["latency at rest"]) < 0.9 and max(rows["latency with a key held"]) < 1.2
-    return "CPU below 6 % with a key down, no unused clock on, every key within 1.2 ms of the UART"
+    assert max(rows["latency at rest (press)"]) < 0.45, max(rows["latency at rest (press)"])
+    assert max(rows["latency held (press)"]) < 0.85, max(rows["latency held (press)"])
+    assert 4.5 <= min(rows["latency at rest (release)"]) and max(rows["latency at rest (release)"]) <= 6.2
+    return (
+        f"CPU <6%, PDMA gated while held, press worst={max(rows['latency at rest (press)']):.2f} ms rest / "
+        f"{max(rows['latency held (press)']):.2f} ms held, release={sum(rows['latency at rest (release)'])/len(rows['latency at rest (release)']):.2f} ms"
+    )
 
 
 TESTS = [value for name, value in list(globals().items()) if name.startswith("test_")]

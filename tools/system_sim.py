@@ -80,7 +80,8 @@ def block_cycles(code):
 
 
 class Keyboard:
-    def __init__(self, image, ble=True, usb=False, spi_flash=b"", trace=()):
+    def __init__(self, image, ble=True, usb=False, spi_flash=b"", trace=(),
+                 row_rise_us=0.0, row_fall_us=0.0):
         if isinstance(image, (str, Path)):
             image = Path(image).read_bytes()
         self.flash = b"\xff" * 0x4000 + image
@@ -114,10 +115,17 @@ class Keyboard:
         # board
         self.keys = set()
         self.ble, self.usb = ble, usb
+        self.row_rise_us = float(row_rise_us)
+        self.row_fall_us = float(row_fall_us)
+        self._row_state = [0] * len(ROWS)
+        self._row_target = [0] * len(ROWS)
+        self._row_gen = [0] * len(ROWS)
         self.spi = bytearray(b"\xff" * 0x40000)
         self.spi[:len(spi_flash)] = spi_flash
         self.spi_cmd, self.spi_rx, self.spi_down, self.spi_wel = [], 0xFF, False, False
         self.spi0_busy_until = 0
+        self.uart_tx_done_until = 0
+        self.pdma3_stall_cycles = 0
         self.exti_level = {}
         self.ble_rx = []
         self.ble_auto = True
@@ -309,6 +317,8 @@ class Keyboard:
             elif self.trap is None and struct.unpack("<H", uc.mem_read(pc - 2, 2))[0] in (0xBF30, 0xBF20):
                 self.pc, self.sleeping = pc, True
                 if self.scr() & 4:
+                    if self.ble and self.now < self.uart_tx_done_until:
+                        self.violations["USART1", "deep_sleep_before_txc", hex(pc), hex(self.uart_tx_done_until - self.now)] += 1
                     self._matrix_changed()
             else:
                 raise RuntimeError(f"Trap {self.trap} at {pc:#x}")
@@ -521,13 +531,45 @@ class Keyboard:
         if port == "C":
             value &= ~(sum(1 << b for b in ROWS) | 1 << BLE_SWITCH[1] | 1 << USB_DETECT[1])
             value |= self.ble << BLE_SWITCH[1] | self.usb << USB_DETECT[1]
-            for row, col in self.keys:
-                if self._out(*COLUMNS[col]):
-                    value |= 1 << ROWS[row]
+            if self.row_rise_us > 0.0 or self.row_fall_us > 0.0:
+                for r, st in enumerate(self._row_state):
+                    if st:
+                        value |= 1 << ROWS[r]
+            else:
+                for row, col in self.keys:
+                    if self._out(*COLUMNS[col]):
+                        value |= 1 << ROWS[row]
         return value
+
+    def _update_row_rc(self):
+        if self.row_rise_us <= 0.0 and self.row_fall_us <= 0.0:
+            return
+        raw = [0] * len(ROWS)
+        for row, col in self.keys:
+            if self._out(*COLUMNS[col]):
+                raw[row] = 1
+        for r in range(len(ROWS)):
+            tgt = raw[r]
+            if tgt == self._row_target[r]:
+                continue
+            self._row_target[r] = tgt
+            self._row_gen[r] += 1
+            gen = self._row_gen[r]
+            if tgt == self._row_state[r]:
+                continue
+            delay_us = self.row_rise_us if tgt else self.row_fall_us
+            if delay_us <= 0.0:
+                self._row_state[r] = tgt
+            else:
+                def _done(row=r, level=tgt, g=gen):
+                    if self._row_gen[row] == g:
+                        self._row_state[row] = level
+                        self._matrix_changed()
+                self.at(max(1, int(delay_us * 48)), _done)
 
     def _matrix_changed(self):
         """Edge detection for the lines the firmware selects with AFIO ESSR."""
+        self._update_row_rc()
         levels = {}
         for port in "ABCD":
             value = self._inputs(port)
@@ -630,6 +672,10 @@ class Keyboard:
         if ch == 1:
             # SPI0 shift register stays BUSY slightly past PDMA completion (~1 byte)
             self.spi0_busy_until = max(self.spi0_busy_until, self.now + cycles + 64)
+        elif ch == 3:
+            cycles += self.pdma3_stall_cycles
+            # Real USART1 TSR shifts the final byte (~87 us) AFTER PDMA TC clears!
+            self.uart_tx_done_until = max(self.uart_tx_done_until, self.now + cycles + (HCLK * 10 // 115200))
 
         def done():
             base = 0x40090000
@@ -646,8 +692,9 @@ class Keyboard:
 
     def _uart_status(self):
         level = self.regs[0x40040008] >> 6 & 3
-        trigger = (1, 4, 8, 14)[level]
-        status = 0x100 | 0x80 | (0x20 if len(self.ble_rx) >= trigger else 0)
+        trigger = (1, 2, 4, 6)[level]  # HT32F52352 real 8-entry USART1 RX FIFO thresholds
+        txc = 0x100 if self.now >= self.uart_tx_done_until else 0
+        status = txc | 0x80 | (0x20 if len(self.ble_rx) >= trigger else 0)
         return status | (0x40 if self.ble_rx and self.now >= self.rx_idle else 0)
 
     rx_idle = rtc_origin = 0
@@ -780,23 +827,31 @@ class Keyboard:
 
     def _usb_write(self, addr, reg, value, old):
         base = 0x400A8000
-        if reg == 0x08:  # ISR (W1C)
+        if reg == 0x08:  # USB_ISR (W1C)
+            self.regs[addr] = old & ~value
+            return
+        if reg >= 0x14 and (reg - 0x14) % 0x14 == 0x08:  # EPnISR (W1C)
             self.regs[addr] = old & ~value
             return
         self.regs[addr] = value
-        if reg == 0x00 and not (value & 0x0C):  # CSR active (not PDWN/LPMODE)
+        if reg == 0x00 and not (value & 0x0C) and not (value & 0x1000) and (old == 0 or (old & 0x04)):  # power-up from reset/PDWN (not 0xB942 Suspend->Resume)
             # Hardware sets USB reset/SOF flag (bit 2) so 0xB8D4 completes cleanly
             self.regs[base + 0x08] |= 4
         elif reg >= 0x14 and (reg - 0x14) % 0x14 == 0 and value & 2:  # EPnCSR.DTX
             ep = (reg - 0x14) // 0x14
-            tcr_addr = base + 0x14 + ep * 0x14 + 0x0C
-            cfgr_addr = base + 0x14 + ep * 0x14 + 0x10
+            ep_base = base + 0x14 + ep * 0x14
+            ier_addr, isr_addr, tcr_addr, cfgr_addr = ep_base + 0x04, ep_base + 0x08, ep_base + 0x0C, ep_base + 0x10
             count = self.regs[tcr_addr] & 0x1FF
             buf_off = self.regs[cfgr_addr] & 0x3FF
             data = bytes(self.usb_sram[buf_off:buf_off + count])
             def sent():
                 self.regs[tcr_addr] = 0
                 self.usb_tx.append((self.now, ep, data))
+                # Fire real HT32 EPn IN completion interrupt (IDTXIF=bit 1, EPnIF=bit 8+ep)!
+                self.regs[isr_addr] |= 2
+                self.regs[base + 0x08] |= 1 << (8 + ep)
+                if (self.regs[ier_addr] & 2) and (self.regs[base + 0x04] & (1 << (8 + ep))):
+                    self.irq("USB")
             self.at(MS, sent)
 
     def set_usb(self, connected):

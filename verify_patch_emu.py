@@ -715,8 +715,9 @@ def fresh_env():
     fw = open(PATCHED_BIN, "rb").read()
     emu = ThumbM0Emu(fw)
     init_keil_data_and_bss(emu)
-    # Guard upper SRAM beyond keymap_ram (0x20003F56..0x20003FFF including IAP magic @ 0x20003FFC)
-    emu.add_forbidden_sram_write(0x20003F56, 0x20004000, "UPPER_SRAM_AND_IAP_MAGIC")
+    # Guard upper SRAM beyond DEBOUNCE_CTR (0x20003F58..0x20003F9D) & USB_EP1_BUF (0x20003FA0..0x20003FBF),
+    # leaving 64-byte guard (0x20003FC0..0x20003FFF including IAP magic @ 0x20003FFC) untouched!
+    emu.add_forbidden_sram_write(0x20003FC0, 0x20004000, "UPPER_SRAM_AND_IAP_MAGIC")
     # Global fatal traps: HardFault loop (0x00C2E4), heap corruption abort (0x0057A0), bkpt #0xab (0x005834)
     def _fatal(name):
         def _h(e):
@@ -811,8 +812,10 @@ def verify_sleep_cycle():
             emu.call(0x00BE1A, (1,))
         for addr in (0x40010000, 0x40088024, 0x4008802C, 0x40088030, 0x4006A100, 0x4006A104,
                      0xE000ED10, 0xE000E100, 0xE000E280, 0xE000E400,
-                     0x40024040, 0x40024044, 0x40024048, 0x40024050, 0x400B401C):
+                     0x40024040, 0x40024044, 0x40024048, 0x40024050, 0x400B401C,
+                     0x400B0024, 0x400B0028, 0x400B2024, 0x400B2028, 0x400B4024, 0x400B4028, 0x400B6024, 0x400B6028):
             emu.mmio[addr] = 0
+        emu.mmio[0x40040010] = 0x180  # USART1->SIFR: TXC|TXDE (empty shift register)
         trace = []
         pins = {0x1E: 1, 0x1F: 1}
         def read_pin(e):
@@ -937,7 +940,7 @@ def verify_sleep_slot():
     assert transact(0x81) == original[11:13]
     # Studio v6 accepts nothing but this exact AP2D reply.
     assert transact(0x81, b"AP2D") == original[11:13] + b"AP2D\x06"
-    assert transact(0x81, b"AP2V") == original[11:13] + b"AP2D\x07\x00"
+    assert transact(0x81, b"AP2V") == original[11:13] + b"AP2D\x08\x00"
     for probe in (b"A", b"AP2", b"AP2X", b"AP2D\x00", b"AP2V\x00"):
         assert transact(0x81, probe) == original[11:13]
     assert not events
@@ -951,7 +954,7 @@ def verify_sleep_slot():
         assert events == [(0x20000148, 2)]
         assert emu.read32(0x2000146C) == secs * 100
         assert transact(0x81) == data
-        assert transact(0x81, b"AP2V") == data + b"AP2D\x07\x00"
+        assert transact(0x81, b"AP2V") == data + b"AP2D\x08\x00"
         # Misc consumes event 2 at 0x98BC. Run the real Flash writer.
         assert emu.call(0x009638) == 0
         events.clear()
@@ -1412,13 +1415,14 @@ def run_all_tests():
     # TEST 12: Strict Memory Integrity Audit (IAP magic, upper SRAM, binary size & diff footprint)
     # ------------------------------------------------------------------
     assert emu.read32(0x20003FFC) == 0xDEADBEEF, "IAP magic word corrupted!"
-    assert all(b == 0xA5 for b in emu.sram[0x3F56:0x3FFC]), "Unused SRAM 0x20003F56..0x20003FFB modified!"
+    assert all(b == 0xA5 for b in emu.sram[0x3FC0:0x3FFC]), "Unused SRAM 0x20003FC0..0x20003FFB modified!"
+    assert all(b == 0 for b in emu.sram[0x3F58:0x3FC0]), "DEBOUNCE_CTR / USB_EP1_BUF not zeroed at boot!"
     patched_fw = open(PATCHED_BIN, "rb").read()
     assert len(patched_fw) <= 0x20000 - FLASH_BASE
     # Verify ZERO unintended bytes changed inside stock code region 0x4000..0x13A73
     diffs = [i for i in range(len(stock_fw)) if patched_fw[i] != stock_fw[i]]
-    assert len(diffs) <= 750, f"Unexpectedly many modified bytes in stock region: {len(diffs)}"
-    print(f"[PASS 12/68] Strict memory & binary audit: IAP magic intact, only {len(diffs)} patched bytes in stock region, cave @ 0x014000")
+    assert len(diffs) <= 800, f"Unexpectedly many modified bytes in stock region: {len(diffs)}"
+    print(f"[PASS 12/75] Strict memory & binary audit: IAP magic intact, only {len(diffs)} patched bytes in stock region, cave @ 0x014000")
     passed += 1
 
     # ------------------------------------------------------------------
@@ -1544,9 +1548,9 @@ def run_all_tests():
         assert e.read8(0x20000478 + 0) == 14 and e.read8(0x20000478 + 1) == 5
         assert e.read32(0x20000478 + 4) == 0x20000530
         assert e.read32(0x20000478 + 0x10) == 0x20000604
-        # Guard 11-layer pressed_keys_bitmask (0x200012A8..0x20001315) & spare bss AFTER IMU_XYZ_CACHE (0x200014C4..0x2000150B)
+        # Guard 11-layer pressed_keys_bitmask (0x200012A8..0x20001315) & spare bss AFTER USB_EP1_HDR (0x200014F4..0x2000150B)
         e.add_forbidden_sram_write(0x200012A8, 0x20001316, "PRESSED_MASK_11LAYERS")
-        e.add_forbidden_sram_write(0x200014C4, 0x2000150C, "SPARE_BSS_AFTER_IMU_CACHE")
+        e.add_forbidden_sram_write(0x200014F4, 0x2000150C, "SPARE_BSS_AFTER_USB_EP1_HDR")
         return e, pp
 
     def read_fb_grid(e):
@@ -2323,7 +2327,9 @@ def run_all_tests():
     for fn in (0x0091F2, 0x0092A8, 0x009316, 0x00937E):
         emu.call(fn, (0x20002920,))
     ble_queued = emu.call(0x00DBEC, (rb,))
-    assert ble_queued >= 60, f"BLE HID reports not enqueued into UART1 ringbuf: {ble_queued} B"
+    assert emu.read8(patcher.HID_BLE_Q + 2) == 1, "BLE Keyboard HID not enqueued into high-priority HID_BLE_Q!"
+    assert emu.read_bytes(patcher.HID_BLE_Q + 4, 8) == bytes([0x00, 0x04, 0, 0, 0, 0, 0, 0])
+    assert ble_queued == 58, f"BLE Media+Gamepad reports not enqueued into UART1 ringbuf: {ble_queued} B"
     out_ble = emu.read_bytes(0x20002800, ble_queued)
     assert out_ble[0] == 0x7B and usb_calls[0] == 0, f"BLE HID framing/routing failed: usb_calls={usb_calls[0]}"
     # Drain ringbuf and test 11-Layer Configurator READ Layer 10 over BLE (src=2 -> dst=2, 8-byte BLE GATT chunks!)
@@ -2670,13 +2676,22 @@ def run_all_tests():
     assert changed == 1 and col_seen == list(range(14)), f"BBM scan order wrong: changed={changed}, cols={col_seen}"
     assert emu.read16(patcher.MATRIX_STATE + 28) == (1 << pressed_key[1])
     assert emu.read16(patcher.MATRIX_STATE + 2 * pressed_key[1]) == (1 << patcher.MATRIX_ROWS[pressed_key[0]])
-    # All 14 columns restored HIGH at rest!
+    # v8.0 Zero-Leakage: all 14 columns stay parked LOW while SCTM0 is active (0 uA pull-down current)!
     for ci, (cp, cb) in enumerate(patcher.MATRIX_COLUMNS):
-        assert (port_out[cp] >> cb) & 1, f"Column {ci} not restored HIGH at rest!"
-    # Second poll with no change returns 0 without full scan!
+        assert ((port_out[cp] >> cb) & 1) == 0, f"Column {ci} not parked LOW during active scan!"
+    # Second poll with no change returns 0 without full scan and keeps all 14 columns parked LOW!
     col_seen.clear()
     assert emu.call(lbls["patch_matrix_poll"]) == 0 and col_seen == [pressed_key[1]]
-    print("[PASS 45/68] emit_matrix — Break-Before-Make 14-column scan, rest-HIGH restore & 1-col fast poll verified!")
+    for ci, (cp, cb) in enumerate(patcher.MATRIX_COLUMNS):
+        assert ((port_out[cp] >> cb) & 1) == 0, f"Column {ci} not parked LOW after poll!"
+    # Returning to EXTI rest (after key released) restores all 14 columns HIGH!
+    for addr in (0x40024040, 0x40024044, 0x40024048, 0x40088030, 0xE000E280, 0x40034010, 0x40034074, 0x4003407C):
+        emu.mmio[addr] = 0
+    emu.mmio[patcher.GPIO_PORTS[2] + 0x1C] = 0
+    assert emu.call(lbls["patch_matrix_rest"]) == 0
+    for ci, (cp, cb) in enumerate(patcher.MATRIX_COLUMNS):
+        assert (port_out[cp] >> cb) & 1, f"Column {ci} not restored HIGH at rest!"
+    print("[PASS 45/75] emit_matrix — BBM 14-col scan, zero-leakage parked-LOW active cols, 1-col poll & rest-HIGH verified!")
     passed += 1
 
     # TEST 46: End-to-End 11-Layer Macro Liana HID Round-Trip (ap2d_studio <-> 0x008B00 <-> SPI Flash <-> 0x007AB0 Playback!)
@@ -2985,6 +3000,7 @@ def run_all_tests():
     emu.write8(0x20001440, 0)
     # 52b: Veto_UART (0x00CDC0) — 60 ms grace across 0xFFFE -> 0x0004 wrap!
     rb_u = 0x20001610
+    emu.mmio[0x40040010] = 0x180  # USART1->SIFR: TXC|TXDE
     emu.write32(rb_u, 0x20002800); emu.write16(rb_u + 4, 0); emu.write16(rb_u + 6, 0); emu.write16(rb_u + 8, 256)
     emu.write8(0x2000150C, 0)
     emu.write16(0x20002A0C, 0xFFFE)
@@ -3212,54 +3228,95 @@ def run_all_tests():
     print(f"[PASS 63/68] RGB fill {fill[0]} -> {fill[1]} and pixel store {pixel[0]} -> {pixel[1]} instructions, same memory and registers")
     passed += 1
 
-    # TEST 64: v7.0 emit_matrix — Multi-EXTI Idempotency (M4), Adaptive 4kHz/2kHz Period, Full 16-bit Tick (M2) & Atomic Snapshot (M3)
+    # TEST 64: v8.0 emit_matrix — Multi-EXTI Idempotency, Adaptive 4kHz/2kHz Period, Full 16-bit Tick & O(1) KEY_FIFO Drain
     emu, p = fresh_env()
-    for addr in (0x40024040, 0x40024044, 0x40024048, 0x40088030, 0xE000E100, 0xE000E280,
+    emu.call(0x007742)
+    for addr in (0x40024040, 0x40024044, 0x40024048, 0x40088024, 0x40088030, 0xE000E100, 0xE000E280,
                  0x40034010, 0x40034074, 0x4003407C, 0x40034080, 0x40034088,
                  0x400B0024, 0x400B0028, 0x400B2024, 0x400B2028,
                  0x400B401C, 0x400B4024, 0x400B4028, 0x400B6024, 0x400B6028):
         emu.mmio[addr] = 0
     emu.mmio[0x40024040] = patcher.ROW_MASK
+    # Simulate key pressed on col=3 (PC0) / row=0 (PC2) whenever PC0 is driven HIGH
+    col_out = {0x400B0000: 0, 0x400B2000: 0, 0x400B4000: 0, 0x400B6000: 0}
+    key_pressed_64 = [True]
+    def _dinr_c(e):
+        return (1 << patcher.MATRIX_ROWS[0]) if (key_pressed_64[0] and (col_out[0x400B4000] & (1 << 0))) else 0
+    emu.mmio[0x400B401C] = _dinr_c
+    # Track SET/RESET writes via hooks on MMIO? Simpler: pre-test patch_matrix_start directly + mock dinr on scan
+    # Actually ThumbM0Emu mmio write stores value directly; keep 0x400B401C returning PC2 high so col 0..13 see press,
+    # Wait: if DINR is always high, discharge_checked aborts! So test EXTI noise-abort vs real key using dynamic callable!
+    class _SimGPIO:
+        def __init__(self):
+            self.held = {(0, 3)}
+            self.out = {0x400B0000: 0, 0x400B2000: 0, 0x400B4000: 0, 0x400B6000: 0}
+    sim_g = _SimGPIO()
+    orig_w32 = emu.write32
+    def _gpio_w32(addr, val):
+        base = addr & ~0xFF
+        off = addr & 0xFF
+        if base in sim_g.out and off in (0x24, 0x28):
+            if off == 0x24:
+                sim_g.out[base] = (sim_g.out[base] | (val & 0xFFFF)) & ~(val >> 16)
+            else:
+                sim_g.out[base] &= ~val
+            return
+        orig_w32(addr, val)
+    emu.write32 = _gpio_w32
+    def _sim_dinr(e):
+        v = 0
+        for r, c in sim_g.held:
+            port_idx, bit = patcher.MATRIX_COLUMNS[c]
+            base = patcher.GPIO_PORTS[port_idx]
+            if sim_g.out[base] & (1 << bit):
+                v |= 1 << patcher.MATRIX_ROWS[r]
+        return v
+    emu.mmio[0x400B401C] = _sim_dinr
     km_sigs = []
     emu.hooks[0x00A500] = lambda e: (km_sigs.append(e.r[0]) or True)
-    # 64a: BLE mode (usb=0) starts SCTM0 at 2 kHz (24000-1); masks EXTI CR & clears EDGEFLGR/EDGESR
+    # 64a: BLE mode (usb=0) starts SCTM0 at 2 kHz (24000-1), turns FMCEN|SRAMEN ON, masks EXTI & emits eager press into KEY_FIFO!
     emu.write8(0x20000001, 0)
     emu.write16(0x200003D0, 0x0123)
     emu.call(0x00A260)  # patch_matrix_exti
     assert emu.read8(patcher.MATRIX_STATE + 30) == 1
     assert emu.mmio[0x40034088] == patcher.MATRIX_PERIOD_BLE - 1
+    assert (emu.mmio[0x40088024] & 5) == 5, "patch_matrix_start did not enable FMCEN|SRAMEN!"
     assert emu.mmio[0x40024040] == 0 and emu.read16(patcher.MATRIX_STATE + 40) == 0x0123
     assert km_sigs == [1]
+    assert all(v == 0 for v in sim_g.out.values()), f"Columns not parked LOW while active: {sim_g.out}"
     # 64b: Second pending EXTI group while active==1 MUST NOT reload CNTR or reprogram CRR!
     emu.mmio[0x40034080] = 0x1234
-    emu.mmio[0x40024040] = patcher.ROW_MASK  # simulate spurious re-enable
+    emu.mmio[0x40024040] = patcher.ROW_MASK
     emu.call(0x00A260)
     assert emu.mmio[0x40034080] == 0x1234 and emu.mmio[0x40024040] == 0, "Multi-EXTI re-entry reloaded CNTR or leaked EXTI!"
-    # 64c: Full 16-bit tick (M2): +256 ticks (same low byte 0x23, diff high byte 0x0223) STILL wakes when needs_tick==1!
+    # 64c: O(1) patch_matrix_update drains KEY_FIFO_BUF -> sets rec(0,3) down|changed & count=1
+    emu.call(0x00713E)
+    rec03 = 0x2000176C + 3 * 8
+    assert (emu.read8(rec03 + 15) & 3) == 3 and emu.read8(0x200019B4) == 1
+    # 64d: Full 16-bit tick (M2): +256 ticks (same low byte 0x23, diff high byte 0x0223) STILL wakes when needs_tick==1!
     emu.write8(patcher.MATRIX_STATE + 31, 1)  # needs_tick = 1
     emu.write16(0x200003D0, 0x0223)           # same low byte as 0x0123!
     km_sigs.clear()
     emu.call(lbls["patch_matrix_timer"])
     assert km_sigs == [0x8000] and emu.read16(patcher.MATRIX_STATE + 40) == 0x0223, f"16-bit tick missed 256-tick wrap: {km_sigs}"
-    # 64d: USB mode (usb=1) uses 4 kHz (12000-1)
+    # 64e: USB mode (usb=1) uses 4 kHz (12000-1) & patch_matrix_rest parks columns HIGH before arming EXTI
+    sim_g.held.clear()
+    emu.write8(0x200019B4, 0)
+    emu.write_bytes(patcher.DEBOUNCE_CTR, bytes(70))
+    emu.write8(patcher.MATRIX_STATE + 43, 0)
     emu.call(lbls["patch_matrix_rest"])
     assert emu.read8(patcher.MATRIX_STATE + 30) == 0 and (emu.mmio[0x40088030] & (1 << 28)) == 0
+    for i, m in enumerate(patcher.COLUMN_MASKS):
+        assert (sim_g.out[patcher.GPIO_PORTS[i]] & m) == m, "Rest did not drive columns HIGH!"
     emu.write8(0x20000001, 1)
+    sim_g.held.add((0, 3))
     emu.call(0x00A260)
     assert emu.mmio[0x40034088] == patcher.MATRIX_PERIOD_USB - 1
-    # 64e: Atomic snapshot copies all 14 halfwords to MATRIX_SNAP
-    for i in range(14):
-        emu.write16(patcher.MATRIX_STATE + 2 * i, 0)
-    emu.write16(patcher.MATRIX_STATE + 6, 1 << patcher.MATRIX_ROWS[0])
-    emu.write16(patcher.MATRIX_STATE + 28, 1 << 3)
-    emu.write16(0x200003D0, 0x0050)
-    emu.call(0x00713E)
-    assert emu.read16(patcher.MATRIX_SNAP + 6) == (1 << patcher.MATRIX_ROWS[0])
-    assert emu.read8(0x200019B4) == 1
-    print("[PASS 64/68] v7.0 emit_matrix — multi-EXTI idempotency, 4kHz/2kHz adaptive period, 16-bit tick & atomic snapshot verified!")
+    assert emu.read8(patcher.MATRIX_STATE + 42) == patcher.DB_TICKS_USB
+    print("[PASS 64/75] v8.0 emit_matrix — multi-EXTI idempotency, 4kHz/2kHz period, 16-bit tick, parked-LOW cols & O(1) KEY_FIFO verified!")
     passed += 1
 
-    # TEST 65: v7.0 emit_clocks & patch_idle_clocks — On-Demand Enables (incl. RTC/PWRCU BKPREN), Busy Refusal & Manual §5.3.1 Gating
+    # TEST 65: v8.0 emit_clocks & patch_idle_clocks — On-Demand Enables (incl. RTC/PWRCU BKPREN), Active-Matrix FMCEN|SRAMEN & §5.3.1 Gating
     emu, p = fresh_env()
     AHB, APB0, APB1 = 0x40088024, 0x4008802C, 0x40088030
     for addr in (AHB, APB0, APB1, 0x40004000, 0x40004014, 0x400B0020, 0x4004900C,
@@ -3289,13 +3346,18 @@ def run_all_tests():
     assert (emu.mmio[APB0] & 0x32) == 0x32, f"Gated busy APB0 clocks: {hex(emu.mmio[APB0])}"
     assert (emu.mmio[APB1] & 0x01010040) == 0x01010000, f"APB1 busy check/BKPREN wrong: {hex(emu.mmio[APB1])}"
     assert (emu.mmio[AHB]  & 0x75) == 0x74, f"Gated active PDMA or failed FMCEN clear: {hex(emu.mmio[AHB])}"
-    # Now release all hardware -> idle clocks gate SPI0, SPI1, I2C1, BFTM0/1, ADC, BKPREN, PDMA, SRAM, FMCEN (keep BMEN|APBEN=0x60)!
+    # While MATRIX_STATE.active == 1 (BLE key held), FMCEN|SRAMEN MUST stay ON (no WFI wake glitches!)
     emu.mmio[0x40004014] = 0x003
-    emu.mmio[0x400B0020] = 0x008        # PA3 CS HIGH
+    emu.mmio[0x400B0020] = 0x008
     emu.mmio[0x4004900C] = 0
     emu.mmio[0x40076000] = 0
     emu.mmio[0x40010000] = 0
     emu.mmio[0x40090018] = 0
+    emu.write8(patcher.MATRIX_STATE + 30, 1)
+    emu.call(lbls["patch_idle_clocks"])
+    assert (emu.mmio[AHB] & 0x65) == 0x65, f"FMCEN|SRAMEN cleared while MATRIX_STATE.active==1: {hex(emu.mmio[AHB])}"
+    # At matrix rest (active == 0) -> idle clocks gate SPI0, SPI1, I2C1, BFTM0/1, ADC, BKPREN, PDMA, SRAM, FMCEN (keep BMEN|APBEN=0x60)!
+    emu.write8(patcher.MATRIX_STATE + 30, 0)
     emu.call(lbls["patch_idle_clocks"])
     assert (emu.mmio[APB0] & 0x32) == 0
     assert (emu.mmio[APB1] & 0x01030040) == 0
@@ -3304,12 +3366,13 @@ def run_all_tests():
     emu.mmio[AHB] = 0x000F0460
     emu.call(lbls["patch_idle_clocks"])
     assert (emu.mmio[AHB] & 0x465) == 0x465
-    print("[PASS 65/68] v7.0 emit_clocks — on-demand enables (incl. RTC BKPREN), busy guards & Manual §5.3.1 AHB gating verified!")
+    print("[PASS 65/75] v8.0 emit_clocks — on-demand enables, active-matrix FMCEN|SRAMEN keep-on & §5.3.1 rest gating verified!")
     passed += 1
 
-    # TEST 66: v7.0 HOST_ACTIVE & HOST_TICK (Hook 64 + Veto_UART) — Zero Boot Veto (M1) & Wraparound-Safe Auto-Clear
+    # TEST 66: v8.0 HOST_ACTIVE & HOST_TICK (Hook 64 + Veto_UART) — Zero Boot Veto (M1) & Wraparound-Safe Auto-Clear
     emu, p = fresh_env()
     rb_u = 0x20001610
+    emu.mmio[0x40040010] = 0x180  # USART1->SIFR: TXC|TXDE
     emu.write32(rb_u, 0x20002800); emu.write16(rb_u + 4, 0); emu.write16(rb_u + 6, 0); emu.write16(rb_u + 8, 256)
     emu.write8(0x2000150C, 0)
     emu.write16(0x20002A0C, 0x0000)
@@ -3380,11 +3443,300 @@ def run_all_tests():
     emu.write8(patcher.MATRIX_STATE + 30, 1)  # SCTM0 already active!
     emu.call(lbls["patch_matrix_wake"])
     assert emu.mmio[0x40024040] == 0, "patch_matrix_wake left row EXTI enabled while SCTM0 was active!"
-    print("[PASS 68/68] v7.0 USB 0xF170 osDelay, KeyMatrix priority 4 & sleep-abort EXTI storm guard verified!")
+    print("[PASS 68/75] v8.0 USB 0xF170 osDelay, KeyMatrix priority 4 & sleep-abort EXTI storm guard verified!")
     passed += 1
 
-    assert passed == 68
-    print(f"\nALL {passed}/68 EMULATOR, TG/DUAL-ROLE, 11-LAYER MACRO, WIRE-PROTOCOL, BLE 5.0, POWER, VETO_LED, RGB, MATRIX & CLOCK TESTS PASSED")
+    # TEST 69: v8.0 asym_eager_defer_pk FSM, Non-Collapse KEY_FIFO & Overflow Resync!
+    emu, p = fresh_env()
+    emu.call(0x007742)
+    for addr in (0x40024040, 0x40024044, 0x40024048, 0x40088024, 0x40088030, 0xE000E100, 0xE000E280,
+                 0x40034010, 0x40034074, 0x4003407C, 0x40034080, 0x40034088,
+                 0x400B0024, 0x400B0028, 0x400B2024, 0x400B2028,
+                 0x400B401C, 0x400B4024, 0x400B4028, 0x400B6024, 0x400B6028):
+        emu.mmio[addr] = 0
+    km_sigs69 = []
+    emu.hooks[0x00A500] = lambda e: (km_sigs69.append(e.r[0]) or True)
+    # Test Backspace physical position (row=1 PC1, col=13 PD2) at BLE 2 kHz (db_ticks=10 -> 5.00 ms)
+    emu.write8(patcher.MATRIX_STATE + 42, 10)
+    bs_mask = 1 << patcher.MATRIX_ROWS[1]
+    def _set_raw_bs(down):
+        emu.write16(patcher.MATRIX_STATE + 2 * 13, bs_mask if down else 0)
+        emu.write16(patcher.MATRIX_STATE + 28, (1 << 13) if down else 0)
+    # 69a: Eager press (0.00 ms!) on very first tick
+    _set_raw_bs(True)
+    assert emu.call(lbls["patch_matrix_debounce_step"]) == 1
+    assert emu.read8(patcher.DEBOUNCE_CTR + 13 * 5 + 1) == (0xC0 | 10)
+    assert emu.read8(patcher.KEY_FIFO_HDR + 1) == 1 and emu.read8(patcher.KEY_FIFO_BUF) == (0x80 | (1 << 4) | 13)
+    # 69b: Make-bounce (raw flips 0/1 during 5 ms press-lockout) produces ZERO extra edges; settles to 0x80 on tick 10
+    for tick in range(1, 11):
+        _set_raw_bs(tick % 2 == 0)  # tick 10 has raw=True -> STABLE DOWN with db_busy=0!
+        assert emu.call(lbls["patch_matrix_debounce_step"]) == 0
+    assert emu.read8(patcher.DEBOUNCE_CTR + 13 * 5 + 1) == 0x80 and emu.read8(patcher.KEY_FIFO_HDR + 3) == 0
+    # 69c: 9 ticks (4.5 ms) false-open chatter followed by 1 tick raw=1 resets cnt=0 with ZERO release!
+    _set_raw_bs(False)
+    for _ in range(9):
+        assert emu.call(lbls["patch_matrix_debounce_step"]) == 0
+    assert emu.read8(patcher.DEBOUNCE_CTR + 13 * 5 + 1) == (0x80 | 9)
+    _set_raw_bs(True)
+    assert emu.call(lbls["patch_matrix_debounce_step"]) == 0
+    assert emu.read8(patcher.DEBOUNCE_CTR + 13 * 5 + 1) == 0x80 and emu.read8(patcher.KEY_FIFO_HDR + 3) == 0
+    # 69d: 10 uninterrupted open ticks (5.00 ms) confirms RELEASE and enters 5.00 ms release-lockout (0x40|10)
+    _set_raw_bs(False)
+    for _ in range(9):
+        assert emu.call(lbls["patch_matrix_debounce_step"]) == 0
+    assert emu.call(lbls["patch_matrix_debounce_step"]) == 1
+    assert emu.read8(patcher.DEBOUNCE_CTR + 13 * 5 + 1) == (0x40 | 10)
+    assert emu.read8(patcher.KEY_FIFO_HDR + 1) == 2 and emu.read8(patcher.KEY_FIFO_BUF + 1) == ((1 << 4) | 13)
+    # 69e: Non-collapse KEY_FIFO drain! Both PRESS & RELEASE are queued -> 1st patch_matrix_update pops ONLY PRESS and requeues 0x8000!
+    emu.write8(patcher.MATRIX_STATE + 30, 1)
+    km_sigs69.clear()
+    emu.call(0x00713E)
+    rec_bs = 0x2000176C + 1 * 0x70 + 13 * 8
+    assert (emu.read8(rec_bs + 15) & 3) == 3 and emu.read8(0x200019B4) == 1
+    assert emu.read8(patcher.KEY_FIFO_HDR + 0) == 1 and km_sigs69 == [0x8000]
+    # Simulate Keyboard Driver consuming PRESS (clears bit 1 'changed'), then 2nd patch_matrix_update pops RELEASE!
+    emu.write8(rec_bs + 15, emu.read8(rec_bs + 15) & ~2)
+    emu.call(0x00713E)
+    assert (emu.read8(rec_bs + 15) & 3) == 2 and emu.read8(0x200019B4) == 0 and emu.read8(patcher.KEY_FIFO_HDR + 0) == 2
+    emu.write8(rec_bs + 15, 0)
+    # 69f: Re-press during release-lockout -> ignored until tick 10, then IMMEDIATELY fires EAGER PRESS at exact 5.00 ms!
+    _set_raw_bs(True)
+    for _ in range(9):
+        assert emu.call(lbls["patch_matrix_debounce_step"]) == 0
+    assert emu.call(lbls["patch_matrix_debounce_step"]) == 1, "Failed immediate re-press at end of release-lockout!"
+    assert emu.read8(patcher.DEBOUNCE_CTR + 13 * 5 + 1) == (0xC0 | 10)
+    # 69g: Ultra-fast <5 ms tap (released DURING press-lockout) keeps db_busy!=0 at tick 10 and cleanly confirms RELEASE!
+    _set_raw_bs(False)
+    for _ in range(10):
+        assert emu.call(lbls["patch_matrix_debounce_step"]) == 0
+    assert emu.read8(patcher.DEBOUNCE_CTR + 13 * 5 + 1) == 0x80 and emu.read8(patcher.KEY_FIFO_HDR + 3) == 1
+    for _ in range(9):
+        assert emu.call(lbls["patch_matrix_debounce_step"]) == 0
+    assert emu.call(lbls["patch_matrix_debounce_step"]) == 1, "<5ms fast tap got stuck!"
+    # 69h: FIFO overflow resync fallback reconciles DEBOUNCE_CTR -> key_records cleanly
+    emu.write8(patcher.KEY_FIFO_HDR + 0, 0); emu.write8(patcher.KEY_FIFO_HDR + 1, 0)
+    emu.write8(patcher.KEY_FIFO_HDR + 2, 1)  # resync=1
+    emu.write8(patcher.DEBOUNCE_CTR + 13 * 5 + 1, 0x80)  # logically DOWN
+    emu.call(0x00713E)
+    assert (emu.read8(rec_bs + 15) & 3) == 3 and emu.read8(0x200019B4) == 1 and emu.read8(patcher.KEY_FIFO_HDR + 2) == 0
+    print("[PASS 69/75] v8.0 asym_eager_defer_pk FSM — 0 ms press, 4.5 ms chatter immunity, <5 ms fast-tap, FIFO non-collapse & resync verified!")
+    passed += 1
+
+    # TEST 70: v8.0 High-Priority Zero-Loss BLE HID_BLE_Q (Hooks 66a-66c) & USART1->SIFR.TXC Guard!
+    emu, p = fresh_env()
+    uart_wakes = [0]
+    emu.hooks[0x00CF20] = lambda e: (uart_wakes.__setitem__(0, uart_wakes[0] + 1) or True)
+    # Enqueue 5 reports (saturating 4-deep queue); 5th report is ALL-UP -> overwrites slot 3 coherently!
+    kbd_buf = 0x20002800
+    for idx, k in enumerate((0x2A, 0x04, 0x05, 0x06, 0x00)):
+        emu.write_bytes(kbd_buf, bytes([1, 0, 0, k, 0, 0, 0, 0, 0]))
+        emu.r[4] = kbd_buf
+        emu.call(lbls["patch_ble_hid_enqueue"])
+    assert emu.read8(patcher.HID_BLE_Q + 2) == 4 and uart_wakes[0] == 5
+    # patch_uart_has_work returns 18 even with empty vendor ringbuf
+    rb_u = 0x20001610
+    emu.write32(rb_u, 0x20002900); emu.write16(rb_u + 4, 0); emu.write16(rb_u + 6, 0); emu.write16(rb_u + 8, 256)
+    assert emu.call(lbls["patch_uart_has_work"], (rb_u,)) == 18
+    # Even when vendor ringbuf is FULL of vendor bytes, patch_uart_pop_hid drains ALL 4 HID reports FIRST with exact 18B Liana header!
+    emu.write_bytes(0x20002900, b"\x7b\x10\x53\x00\x02\x00\x00\x7d\x11\x01")
+    emu.write16(rb_u + 6, 10)
+    drained = []
+    for _ in range(4):
+        emu.r[4] = 0x2000150C; emu.r[5] = rb_u
+        assert emu.call(lbls["patch_uart_pop_hid"]) == 1
+        frame = emu.read_bytes(0x20001510, 18)
+        assert frame[:10] == bytes.fromhex("7b1253000a00007d1004"), f"Bad Liana HID header: {frame[:10].hex()}"
+        drained.append(frame[12])
+    assert drained == [0x2A, 0x04, 0x05, 0x00], f"Coalesced HID sequence wrong (lost ALL-UP!): {drained}"
+    # 5th pop falls through to vendor ringbuf (returns 0 and pops 0x7B into [r4+4])!
+    emu.r[4] = 0x2000150C; emu.r[5] = rb_u
+    assert emu.call(lbls["patch_uart_pop_hid"]) == 0 and emu.read8(0x20001510) == 0x7B
+    # Veto_UART: vetoes if HID_BLE_Q.count > 0 OR if USART1->SIFR.TXC (bit 8) == 0!
+    emu.write16(rb_u + 4, 10); emu.write8(0x2000150C, 0)
+    emu.write16(0x20002A0C, 0); emu.write16(0x200003D0, 20)
+    emu.mmio[0x40040010] = 0x080  # TXDE=1, TXC=0 (shift register still draining!) -> MUST VETO & refresh last_uart_tick=20!
+    assert emu.call(0x00CDC0) == 1, "Veto_UART allowed DeepSleep1 while USART1->SIFR.TXC == 0!"
+    emu.mmio[0x40040010] = 0x180  # TXC=1 -> still in 60 ms grace at tick 25, ALLOWS sleep at tick 26!
+    emu.write16(0x200003D0, 25)
+    assert emu.call(0x00CDC0) == 1
+    emu.write16(0x200003D0, 26)
+    assert emu.call(0x00CDC0) == 0
+    emu.write8(patcher.HID_BLE_Q + 2, 1)
+    assert emu.call(0x00CDC0) == 1, "Veto_UART allowed DeepSleep1 while HID_BLE_Q non-empty!"
+    print("[PASS 70/75] v8.0 HID_BLE_Q — zero-loss coalesced ALL-UP, vendor preemption, exact 18B Liana & TXC sleep guard verified!")
+    passed += 1
+
+    # TEST 71: v8.0 Zero-Drop Authoritative USB EP1 IN Handoff (Hooks 67a-67c) & Bus-Reset Deadlock Immunity!
+    emu, p = fresh_env()
+    emu.call(0x007742)
+    ep1_busy = [False]
+    ep1_sent = []
+    def _mock_bb0a(e):
+        ep, ptr, ln = e.r[0], e.r[1], e.r[2]
+        if ep1_busy[0]:
+            e.r[0] = 0
+            return True
+        ep1_sent.append((ep, e.read_bytes(ptr, ln)))
+        e.r[0] = ln
+        return True
+    emu.hooks[0x00BB0A] = _mock_bb0a
+    emu.hooks[0x00B998] = lambda e: True
+    # 71a: CONFIGURED (state==6), EP1 idle -> sends 9-byte 6KRO directly, valid=0
+    usbd_71 = 0x20002900
+    emu.write32(0x200029E4, usbd_71)
+    emu.write8(usbd_71 + 0x32, 6)
+    nkro_71 = [0]
+    emu.hooks[0x008278] = lambda e: (setattr(e, "r", [nkro_71[0]] + e.r[1:]) or True)
+    rep1 = bytes([1, 0, 0, 0x2A, 0, 0, 0, 0, 0])
+    emu.write_bytes(0x20002800, rep1)
+    emu.r[4] = 0x20002800
+    emu.call(lbls["patch_usb_hid_send"])
+    assert ep1_sent == [(1, rep1)] and emu.read8(patcher.USB_EP1_HDR) == 0
+    # 71b: EP1 busy -> stashes rep2 (32B NKRO), then overwrites with newer rep3 (9B ALL-UP)!
+    ep1_busy[0] = True
+    nkro_71[0] = 1
+    rep2 = bytes([2]) + bytes([0xFF] * 31)
+    rep3 = bytes([1, 0, 0, 0, 0, 0, 0, 0, 0])
+    emu.write_bytes(0x20002800 + 9, rep2)
+    emu.r[4] = 0x20002800
+    emu.call(lbls["patch_usb_hid_send"])
+    assert emu.read8(patcher.USB_EP1_HDR) == 1 and emu.read8(patcher.USB_EP1_HDR + 1) == 32
+    nkro_71[0] = 0
+    emu.write_bytes(0x20002800, rep3)
+    emu.r[4] = 0x20002800
+    emu.call(lbls["patch_usb_hid_send"])
+    assert emu.read8(patcher.USB_EP1_HDR) == 1 and emu.read8(patcher.USB_EP1_HDR + 1) == 9
+    # 71c: EP2 completion ISR ignores EP1 stash; EP1 completion ISR submits stashed rep3 immediately!
+    ep1_busy[0] = False
+    emu.r[4] = 2
+    emu.call(lbls["patch_usb_ep_done"], (1 << 2,))
+    assert len(ep1_sent) == 1 and emu.read8(patcher.USB_EP1_HDR) == 1
+    emu.r[4] = 1
+    emu.call(lbls["patch_usb_ep_done"], (1 << 1,))
+    assert ep1_sent[-1] == (1, rep3) and emu.read8(patcher.USB_EP1_HDR) == 0
+    # 71d: Bus-reset deadlock immunity — even if valid==1 was left stale, patch_usb_hid_send tries 0x00BB0A FIRST!
+    emu.write8(patcher.USB_EP1_HDR, 1)
+    emu.r[4] = 0x20002800
+    emu.call(lbls["patch_usb_hid_send"])
+    assert len(ep1_sent) == 3 and emu.read8(patcher.USB_EP1_HDR) == 0
+    # 71e: Unplug clears USB_EP1_HDR.valid
+    emu.write8(patcher.USB_EP1_HDR, 1)
+    emu.mmio[0x40088024] = 0x465; emu.mmio[0x400A8000] = 0x400
+    emu.call(lbls["patch_usb_phy_gate_off"])
+    assert emu.read8(patcher.USB_EP1_HDR) == 0
+    print("[PASS 71/75] v8.0 USB EP1 IN — zero-drop 6KRO/NKRO handoff, EP1 ISR submit & bus-reset deadlock immunity verified!")
+    passed += 1
+
+    # TEST 72: v8.0 Atomic Scan Abort (returns 2) on Unsettled 128-Loop Discharge (Zero Ghost Attribution!)
+    emu, p = fresh_env()
+    emu.call(0x007742)
+    for addr in (0x400B0024, 0x400B0028, 0x400B2024, 0x400B2028,
+                 0x400B4024, 0x400B4028, 0x400B6024, 0x400B6028):
+        emu.mmio[addr] = 0
+    # Seed known valid MATRIX_STATE.rows[13] = PC1, held = 1<<13
+    emu.write16(patcher.MATRIX_STATE + 2 * 13, 1 << patcher.MATRIX_ROWS[1])
+    emu.write16(patcher.MATRIX_STATE + 28, 1 << 13)
+    # Row stuck HIGH continuously (discharge fails after 128 loops ~= 18.7 us -> returns explicit abort code 2!)
+    emu.mmio[0x400B401C] = 1 << patcher.MATRIX_ROWS[1]
+    assert emu.call(lbls["patch_matrix_scan"]) == 2, "Stuck-high discharge did not return abort code 2!"
+    assert emu.read16(patcher.MATRIX_STATE + 2 * 13) == (1 << patcher.MATRIX_ROWS[1])
+    assert emu.read16(patcher.MATRIX_STATE + 28) == (1 << 13)
+    assert all(emu.read16(patcher.MATRIX_STATE + 2 * c) == 0 for c in range(13)), "Aborted scan leaked partial rows!"
+    assert emu.call(lbls["patch_matrix_poll"]) == 2, "Stuck-high poll did not return abort code 2!"
+    print("[PASS 72/75] v8.0 atomic scan/poll abort — unsettled 18.7 us discharge returns code 2 & preserves MATRIX_STATE!")
+    passed += 1
+
+    # TEST 73: v8.0 Atomic FIFO Overflow Flush + Runtime Keymap Save Held-Key Preservation (GPT-6.2 Sol #1 & #2)
+    emu, p = fresh_env()
+    emu.call(0x007742)
+    assert emu.read8(patcher.HIGH_SRAM_INITED) == 1
+    # 73a: Fill KEY_FIFO_BUF with 31 stale BS-DOWN entries, then push 32nd edge -> pkfp_full atomically flushes rd=wr=0 & sets resync=1!
+    emu.write_bytes(patcher.KEY_FIFO_BUF, bytes([0x80 | (1 << 4) | 13] * 32))
+    emu.write8(patcher.KEY_FIFO_HDR + 0, 1); emu.write8(patcher.KEY_FIFO_HDR + 1, 0); emu.write8(patcher.KEY_FIFO_HDR + 2, 0)
+    emu.call(lbls["patch_key_fifo_push"], ((1 << 4) | 13,))
+    assert emu.read8(patcher.KEY_FIFO_HDR + 0) == 0 and emu.read8(patcher.KEY_FIFO_HDR + 1) == 0 and emu.read8(patcher.KEY_FIFO_HDR + 2) == 1
+    # 73b: Runtime patch_init_keymap (HIGH_SRAM_INITED==1) MUST preserve DEBOUNCE_CTR & USB_EP1_BUF,
+    #      and scan_special_keys (0x00775C -> Hook 69) MUST preserve key_records.flags(+15) while clearing +10!
+    emu.write8(patcher.DEBOUNCE_CTR + 66, 0x80)
+    emu.write8(patcher.USB_EP1_BUF, 0x5A)
+    rec_bs = 0x2000176C + 1 * 0x70 + 13 * 8
+    emu.write8(rec_bs + 10, 0x08); emu.write8(rec_bs + 15, 0x01); emu.write8(0x200019B4, 1)
+    emu.call(0x007742)  # runtime keymap reload!
+    assert emu.read8(patcher.DEBOUNCE_CTR + 66) == 0x80 and emu.read8(patcher.USB_EP1_BUF) == 0x5A
+    emu.call(0x00775C, (0x2000176C,))
+    assert emu.read8(rec_bs + 15) == 0x01 and emu.read8(patcher.MATRIX_STATE + 31) == 1
+    print("[PASS 73/75] v8.0 FIFO overflow atomic flush + runtime keymap save held-key preservation verified!")
+    passed += 1
+
+    # TEST 74: v8.0 Timer Abort Skips Debounce + Anti-Livelock Guard on Period Overrun (GPT-6.2 Sol #3 & #4)
+    emu, p = fresh_env()
+    emu.call(0x007742)
+    for addr in (0x4003407C, 0x40034080, 0xE000E280, 0x400B0024, 0x400B0028, 0x400B2024, 0x400B2028,
+                 0x400B4024, 0x400B4028, 0x400B6024, 0x400B6028):
+        emu.mmio[addr] = 0
+    emu.hooks[0x00A500] = lambda e: True
+    emu.write8(patcher.MATRIX_STATE + 30, 1); emu.write8(patcher.MATRIX_STATE + 42, 10)
+    emu.write8(patcher.DEBOUNCE_CTR + 66, 0x87); emu.write8(patcher.KEY_FIFO_HDR + 3, 1)  # db_busy=1!
+    emu.mmio[0x400B401C] = 1 << patcher.MATRIX_ROWS[1]  # stuck row -> poll returns 2 (abort)!
+    emu.call(lbls["patch_matrix_timer"])
+    assert emu.read8(patcher.DEBOUNCE_CTR + 66) == 0x87, "Aborted poll still stepped DEBOUNCE_CTR on stale rows!"
+    # Anti-livelock guard: if SCTM0->INTSR re-latched during slow scan, timer exit clears CNTR=0, INTSR=0 & ICPR!
+    emu.mmio[0x400B401C] = 0
+    emu.mmio[0x40034080] = 0x0500
+    # Simulate INTSR re-latching AFTER initial clear by setting it inside a hook on patch_matrix_poll return!
+    emu.hooks[lbls["patch_matrix_poll"]] = lambda e: (e.mmio.__setitem__(0x4003407C, 0x100) or setattr(e, "r", [2] + e.r[1:]) or True)
+    emu.call(lbls["patch_matrix_timer"])
+    assert emu.mmio[0x40034080] == 0 and emu.mmio[0x4003407C] == 0 and emu.mmio[0xE000E280] == (1 << patcher.SCTM0_IRQ)
+    print("[PASS 74/75] v8.0 electrical-abort debounce skip + SCTM0 anti-livelock overrun guard verified!")
+    passed += 1
+
+    # TEST 75: v8.0 USB Suspend Stash + USB Resume Flush + USB Reset Clear (Hooks 67d-67f, GPT-6.2 Sol #5)
+    emu, p = fresh_env()
+    emu.call(0x007742)
+    ep1_75, wakes_75, clr_75 = [], [0], []
+    nkro_75 = [0]
+    emu.hooks[0x008278] = lambda e: (setattr(e, "r", [nkro_75[0]] + e.r[1:]) or True)
+    emu.hooks[0x00C9EC] = lambda e: (wakes_75.__setitem__(0, wakes_75[0] + 1) or True)
+    emu.hooks[0x00B998] = lambda e: (clr_75.append(e.r[0]) or True)
+    emu.hooks[0x00BB0A] = lambda e: (ep1_75.append((e.r[0], e.read_bytes(e.r[1], e.r[2]))) or setattr(e, "r", [e.r[2]] + e.r[1:]) or True)
+    # 75a: 6KRO suspend stash + remote wakeup inside PRIMASK (state == 3!)
+    usbd_ctx = 0x20002900
+    emu.write32(0x200029E4, usbd_ctx)
+    emu.write8(usbd_ctx + 0x32, 3)  # USB_STATE_SUSPENDED
+    kbd_buf = 0x20002800
+    emu.write_bytes(kbd_buf, bytes([0, 0, 0, 0, 0, 0, 0, 0, 0]))
+    emu.r[4] = kbd_buf
+    emu.call(lbls["patch_usb_hid_send"])
+    assert wakes_75[0] == 1 and emu.read8(patcher.USB_EP1_HDR) == 1 and emu.read8(patcher.USB_EP1_HDR + 1) == 9
+    assert emu.read_bytes(patcher.USB_EP1_BUF, 9) == bytes([1, 0, 0, 0, 0, 0, 0, 0, 0])
+    # 75b: USB Resume ISR flushes stashed 6KRO ALL-UP when state==6
+    emu.write8(usbd_ctx + 0x32, 6)
+    emu.r[6] = usbd_ctx
+    emu.call(lbls["patch_usb_resume_flush"], (8,))
+    assert clr_75 == [8] and ep1_75 == [(1, bytes([1, 0, 0, 0, 0, 0, 0, 0, 0]))] and emu.read8(patcher.USB_EP1_HDR) == 0
+    # 75c: Race — Resume happened BEFORE uhs_atomic (state already 6!) -> submits directly via 0xBB0A, NO wake!
+    emu.r[4] = kbd_buf
+    emu.call(lbls["patch_usb_hid_send"])
+    assert wakes_75[0] == 1 and len(ep1_75) == 2 and emu.read8(patcher.USB_EP1_HDR) == 0
+    # 75d: Race — Bus Reset happened BEFORE uhs_atomic (state == 4!) -> aborts without stashing or waking!
+    emu.write8(usbd_ctx + 0x32, 4)
+    emu.r[4] = kbd_buf
+    emu.call(lbls["patch_usb_hid_send"])
+    assert wakes_75[0] == 1 and len(ep1_75) == 2 and emu.read8(patcher.USB_EP1_HDR) == 0
+    # 75e: NKRO suspend stash + USB Bus Reset clears stale stash!
+    emu.write8(usbd_ctx + 0x32, 3)
+    nkro_75[0] = 1
+    emu.write_bytes(kbd_buf + 9, bytes(32))
+    emu.r[4] = kbd_buf
+    emu.call(lbls["patch_usb_hid_send"])
+    assert wakes_75[0] == 2 and emu.read8(patcher.USB_EP1_HDR) == 1 and emu.read8(patcher.USB_EP1_HDR + 1) == 32 and emu.read8(patcher.USB_EP1_BUF) == 2
+    emu.call(lbls["patch_usb_reset_clear"], (4,))
+    assert clr_75 == [8, 4] and emu.read8(patcher.USB_EP1_HDR) == 0
+    print("[PASS 75/75] v8.0 unified atomic USB HID send, Suspend wake, Resume EP1 flush & Reset clear (Hooks 67a-67d) verified!")
+    passed += 1
+
+    assert passed == 75
+    print(f"\nALL {passed}/75 EMULATOR, TG/DUAL-ROLE, 11-LAYER MACRO, WIRE-PROTOCOL, BLE 5.0, POWER, VETO_LED, RGB, MATRIX & CLOCK TESTS PASSED")
 
 
 if __name__ == "__main__":

@@ -75,16 +75,26 @@ PWR_STATE = 0x20001460        # 16 B -> Power, smart SPI0 DMA & 32-bit LED sleep
 PREVIOUS_FRAME = 0x200007AC  # 210 of 288 B, ends before Animate TCB at 0x200008CC
 IDLE_STACK_NEW = 0x20000010  # 256 B, ends at Misc TCB at 0x20000110
 RTOS_CLOCK = 0x200003D0      # +0: uint16 tick, +16: uint32 wrap count
-MATRIX_STATE = 0x20001470    # 42 B, see emit_matrix()
-MATRIX_PERIOD_USB = 12000    # 4 kHz in USB wired mode (1 ms host poll)
-MATRIX_PERIOD_BLE = 24000    # 2 kHz in BLE mode (7.5 ms min conn interval)
-HOST_TICK = 0x2000149A       # uint16 tick of the last packet from a BLE host
-HOST_ACTIVE = 0x2000149C     # uint8: 1 while HOST_TICK window is active (0 at boot)
-IMU_AWAKE = 0x2000149D       # uint8: 0=idle/off, 1=GamePad owns I2C1, 2=Protocol cmd 0x50/04 owns I2C1
-MATRIX_SNAP = 0x200014A0     # 28 B: atomic snapshot of rows[14] for patch_matrix_update
-IMU_XYZ_CACHE = 0x200014BC   # 6 B: latest LIS2DH XYZ sample (served to cmd 0x50/04 while GamePad owns I2C1)
+MATRIX_STATE = 0x20001470    # 44 B, see emit_matrix()
+MATRIX_PERIOD_USB = 12000    # 4 kHz in USB wired mode (0.25 ms tick, 1 ms host poll)
+MATRIX_PERIOD_BLE = 24000    # 2 kHz in BLE mode (0.50 ms tick, 7.5 ms min conn interval)
+DB_TICKS_USB = 20            # 20 * 0.25 ms = 5.00 ms hardware debounce (press/release lockout + defer-release)
+DB_TICKS_BLE = 10            # 10 * 0.50 ms = 5.00 ms hardware debounce (press/release lockout + defer-release)
+HOST_TICK = 0x2000149C       # uint16 tick of the last packet from a BLE host
+HOST_ACTIVE = 0x2000149E     # uint8: 1 while HOST_TICK window is active (0 at boot)
+IMU_AWAKE = 0x2000149F       # uint8: 0=idle/off, 1=GamePad owns I2C1, 2=Protocol cmd 0x50/04 owns I2C1
+IMU_XYZ_CACHE = 0x200014A0   # 6 B: latest LIS2DH XYZ sample (served to cmd 0xD0/04 while GamePad owns I2C1)
+KEY_FIFO_HDR = 0x200014A8    # 4 B: +0 rd, +1 wr, +2 resync, +3 db_busy (ordered ISR->KeyMatrix edge queue)
+KEY_FIFO_BUF = 0x200014AC    # 32 B: 32 x uint8 ((is_down<<7)|(row<<4)|col)
+HID_BLE_Q = 0x200014CC       # 36 B: +0 rd, +1 wr, +2 count, +4..+35 reports[4][8] (high-priority zero-loss BLE HID)
+USB_EP1_HDR = 0x200014F0     # 4 B: +0 valid, +1 len, +2 km_fast_flags, +3 high_sram_inited
+KM_FAST_FLAGS = 0x200014F2   # 1 B: O(1) Thread KeyMatrix plain-key fast dispatch flags
+HIGH_SRAM_INITED = 0x200014F3 # 1 B: 0 on cold boot (Keil ZI), 1 after DEBOUNCE_CTR/USB_EP1_BUF zeroed once
+# Spare freed .bss guard before UART ctx (0x2000150C): 0x200014F4..0x2000150B (24 B)
+DEBOUNCE_CTR = 0x20003F58    # 70 B (col*5 + row): per-key asym_eager_defer_pk FSM (zeroed at boot)
+USB_EP1_BUF = 0x20003FA0     # 32 B: pending 9B/32B authoritative USB EP1 IN report (zeroed at boot; 60 B guard before 0x20003FFC)
 HOST_QUIET = 50              # ticks. Hosts split long settings into many packets
-FW_VERSION = 7, 0
+FW_VERSION = 8, 0
 CKCU = 0x40088000            # clock unit. AHBCCR +0x24, APBCCR0 +0x2C, APBCCR1 +0x30
 TICKS_PER_SEC = 100          # SysTick setup at 0xF126
 BLE_SLEEP_MIN_S, BLE_SLEEP_DEFAULT_S, BLE_SLEEP_MAX_S = 10, 60, 3600
@@ -189,6 +199,9 @@ class ThumbAsm:
     def pop(self, regs, pc=False):
         mask = sum(1 << r for r in regs) | (0x100 if pc else 0)
         self.emit16(0xBC00 | mask)
+
+    def bx(self, rm):
+        self.emit16(0x4700 | ((rm & 0xF) << 3))
 
     def bx_lr(self):
         self.emit16(0x4770)
@@ -475,25 +488,45 @@ GPIO_IN, GPIO_SET, GPIO_RESET = 0x1C, 0x24, 0x28
 
 
 def emit_matrix(a):
-    """Interrupt driven key scan.
+    """Interrupt-driven zero-leakage matrix scanner with hardware-timed asym_eager_defer_pk debounce.
 
-    Stock scanned in an endless loop for as long as any key was down, so the
-    CPU never slept. Here a timer samples the matrix while a key is down and
-    wakes the KeyMatrix thread only for a change, or once per 10 ms tick when
-    a key with a hold function is involved. With all keys up the timer and
-    its clock are off and the row lines interrupt as before.
+    Physics & architecture (v8.0):
+    - While SCTM0 owns the matrix (active == 1), all 14 columns stay parked LOW between
+      polls -> 0.00 uA held-key row pull-down current (down from ~72 uA/key) and zero
+      initial discharge wait on steady polls. Columns are driven HIGH only in patch_matrix_rest()
+      right before arming row EXTI.
+    - Column settle is 56 loops (~3.5 us at 48 MHz, >2x v7.0 and exceeding v6.1's 2.77 us floor)
+      so high-resistance/worn switches cleanly cross VIH = 0.65*VDD before GPIOC->DINR is read.
+    - Break-before-make discharge is conditional (0 cycles whenever the prior column had no row
+      high) with a 128-loop (~18.7 us) bound covering 46 kOhm * ~380 pF. If any column ever
+      fails to discharge within 18.7 us, the entire scan is atomically aborted without mutating
+      MATRIX_STATE so stale voltage is never attributed to the next column (e.g. PD1 -> PD2).
+    - Per-key 1-byte FSM in DEBOUNCE_CTR[col*5 + row] runs inside SCTM0/EXTI ISR on exact
+      hardware timer ticks (0.25 ms USB / 0.50 ms BLE -> 5.00 ms exact qualification):
+        * 0x00          : IDLE UP -> raw=1 triggers EAGER PRESS (0.00 ms latency) -> 0xC0|db_ticks
+        * 0xC0|cnt      : PRESS-LOCKOUT (5 ms) -> ignores make-bounce -> 0x80
+        * 0x80|cnt      : STABLE DOWN / DEFER-RELEASE -> raw=1 resets cnt=0 (100% immune to
+                          61 us..4.5 ms false-open chatter!); raw=0 for 5.00 ms straight ->
+                          RELEASE -> 0x40|db_ticks
+        * 0x40|cnt      : RELEASE-LOCKOUT (5 ms) -> ignores break-bounce -> 0x00
+    - Accepted transitions enter the 32-entry ordered KEY_FIFO_BUF. patch_matrix_update (O(1))
+      drains events without ever collapsing two edges of the same key before Thread Keyboard
+      Driver consumes the first edge, and skips the 70-key needs_tick scan for plain keys.
 
-    All scanning runs at interrupt level. Every interrupt has the same
-    priority, so two scans can never overlap.
-
-    MATRIX_STATE: +0 uint16 rows[14] (raw port C bits), +28 uint16 held columns,
-    +30 uint8 active, +31 uint8 needs_tick (hold time or debounce running),
-    +32 uint16 free column masks[4], +40 uint16 last_tick (full 16-bit RTOS tick).
+    MATRIX_STATE (44 B @ 0x20001470):
+      +0..+27 : uint16 rows[14] (settled raw port C row bits)
+      +28     : uint16 held (bitmask of columns with any raw row high)
+      +30     : uint8  active (1 while SCTM0 owns the matrix)
+      +31     : uint8  needs_tick (1 while any +10 != 0 special key needs 100 Hz wake)
+      +32..+39: uint16 free[4] (per-port free column masks)
+      +40     : uint16 last_tick (full 16-bit RTOS tick)
+      +42     : uint8  db_ticks (20 USB / 10 BLE = 5.00 ms)
+      +43     : uint8  db_active (count of keys with DEBOUNCE_CTR[k] != 0)
     """
     rows_in = GPIO_PORTS[2] + GPIO_IN
 
     def drive(offset, masks=None):
-        """Write one mask per port. Clobbers r0..r2. masks=None reads +32."""
+        """Write one mask per port. Clobbers r0..r2. masks=None reads +32 from [r4]."""
         a.ldr_lit(1, GPIO_PORTS[0] + GPIO_SET)
         a.movs_i(2, 0x20)
         a.lsls_i(2, 2, 8)
@@ -508,20 +541,21 @@ def emit_matrix(a):
             if i < 3:
                 a.adds_r(1, 1, 2)
 
-    def discharge(tag):
-        """Break before make. Wait until every row reads low, 7 us at most."""
-        a.movs_i(2, 48)
+    def discharge_checked(tag, fail_lbl):
+        """Wait until all rows read LOW (up to 128 loops ~= 18.7 us). Branches to fail_lbl if stuck high."""
+        a.movs_i(2, 128)
         a.label(tag)
         a.ldr_i(3, 5)
         a.tst(3, 6)
         a.bcc("eq", tag + "_low")
         a.subs_i3(2, 2, 1)
         a.bcc("ne", tag)
+        a.b(fail_lbl)
         a.label(tag + "_low")
 
     def settle(tag):
-        """About 1.5 us for the driven column to settle across PCB RC."""
-        a.movs_i(2, 24)
+        """56 iterations = 168 core cycles (~3.5-4.0 us) for driven column RC to cross VIH cleanly."""
+        a.movs_i(2, 56)
         a.label(tag)
         a.subs_i3(2, 2, 1)
         a.bcc("ne", tag)
@@ -531,98 +565,144 @@ def emit_matrix(a):
         a.ldr_lit(5, rows_in)
         a.ldr_lit(6, ROW_MASK)
 
-    # --- sample every column. r0 = 1 when a raw row bit differs from last time
+    # --- Atomic all-or-nothing 14-column scan. Leaves all columns parked LOW!
+    # Returns r0 = 1 if any settled raw row bit changed vs MATRIX_STATE.rows[], else 0.
     a.label("patch_matrix_scan")
     a.push([4, 5, 6, 7], lr=True)
-    a.sub_sp(12)                    # [0] changed, [4] held, [8] column bit
+    a.sub_sp(44)                    # [0..27] tmp_rows[14], [28] changed, [32] held, [36] col_bit, [40] prev_high
     rows_setup()
     drive(GPIO_RESET, COLUMN_MASKS)
+    # Initial discharge only if any row is currently high (e.g. first scan out of EXTI rest).
+    a.ldr_i(3, 5)
+    a.tst(3, 6)
+    a.bcc("eq", "ms_init_low")
+    discharge_checked("ms_init_dis", "ms_abort")
+    a.label("ms_init_low")
     a.movs_i(0, 0)
-    a.str_sp(0, 0)
-    a.str_sp(0, 4)
-    a.movs_i(0, 1)
-    a.str_sp(0, 8)
-    for i, mask in enumerate(COLUMN_MASKS):
-        a.ldr_lit(0, mask)
-        a.strh_i(0, 4, 32 + 2 * i)
+    a.str_sp(0, 40)                 # prev_high = 0
+    a.mov_from_sp(4)                # r4 = &tmp_rows[0]
     a.ldr_lbl(7, "matrix_columns")
+    a.movs_i(0, len(MATRIX_COLUMNS))
+    a.str_sp(0, 36)                 # loop counter = 14
     a.label("ms_column")
-    discharge("ms_discharge")
+    a.ldr_sp(3, 40)                 # prev_high
+    a.cmp_i(3, 0)
+    a.bcc("eq", "ms_no_dis")        # 0 cycles when previous column raised no row!
+    discharge_checked("ms_discharge", "ms_abort")
+    a.label("ms_no_dis")
     a.ldr_i(1, 7)                   # port
     a.ldrh_i(0, 7, 4)               # mask
     a.str_i(0, 1, GPIO_SET)
     settle("ms_settle")
-    a.ldr_i(3, 5)
-    a.str_i(0, 1, GPIO_RESET)
+    a.ldr_i(3, 5)                   # read GPIOC->DINR
+    a.str_i(0, 1, GPIO_RESET)       # immediately park column LOW
     a.ands(3, 6)
-    a.ldrh_i(2, 4)
-    a.strh_i(3, 4)
-    a.eors(2, 3)
-    a.ldr_sp(1, 0)
-    a.orrs(1, 2)
-    a.str_sp(1, 0)
-    a.ldr_sp(1, 8)
-    a.cmp_i(3, 0)
-    a.bcc("eq", "ms_open")
-    a.ldr_sp(2, 4)                  # remember the column as held
-    a.orrs(2, 1)
-    a.str_sp(2, 4)
-    a.ldrh_i(2, 7, 6)               # and take it out of the free mask
-    a.ldr_lit(3, MATRIX_STATE + 32)
-    a.adds_r(3, 3, 2)
-    a.ldrh_i(2, 3)
-    a.bics(2, 0)
-    a.strh_i(2, 3)
-    a.label("ms_open")
+    a.strh_i(3, 4, 0)               # tmp_rows[col] = r3
+    a.str_sp(3, 40)                 # prev_high = r3
     a.adds_i8(7, 8)
     a.adds_i8(4, 2)
+    a.ldr_sp(0, 36)
+    a.subs_i3(0, 0, 1)
+    a.str_sp(0, 36)
+    a.bcc("ne", "ms_column")
+
+    # All 14 columns passed electrical qualification -> atomically commit into MATRIX_STATE!
+    a.ldr_lit(4, MATRIX_STATE)
+    for i, mask in enumerate(COLUMN_MASKS):
+        a.ldr_lit(0, mask)
+        a.strh_i(0, 4, 32 + 2 * i)  # reset free[0..3] = COLUMN_MASKS
+    a.movs_i(0, 0)
+    a.str_sp(0, 28)                 # changed = 0
+    a.str_sp(0, 32)                 # held = 0
+    a.movs_i(0, 1)
+    a.str_sp(0, 36)                 # col_bit = 1
+    a.mov_from_sp(5)                # r5 = &tmp_rows[0]
+    a.ldr_lbl(7, "matrix_columns")
+    a.label("ms_commit")
+    a.ldrh_i(3, 5, 0)               # new_row
+    a.ldrh_i(2, 4, 0)               # old_row
+    a.strh_i(3, 4, 0)               # MATRIX_STATE.rows[col] = new_row
+    a.eors(2, 3)
+    a.ldr_sp(1, 28)
+    a.orrs(1, 2)
+    a.str_sp(1, 28)                 # changed |= old ^ new
+    a.ldr_sp(1, 36)                 # col_bit
+    a.cmp_i(3, 0)
+    a.bcc("eq", "ms_commit_open")
+    a.ldr_sp(2, 32)
+    a.orrs(2, 1)
+    a.str_sp(2, 32)                 # held |= col_bit
+    a.ldrh_i(0, 7, 4)               # pin mask
+    a.ldrh_i(2, 7, 6)               # port * 2
+    a.ldr_lit(3, MATRIX_STATE + 32)
+    a.adds_r(3, 3, 2)
+    a.ldrh_i(2, 3, 0)
+    a.bics(2, 0)                    # free[port] &= ~pin_mask
+    a.strh_i(2, 3, 0)
+    a.label("ms_commit_open")
+    a.adds_i8(7, 8)
+    a.adds_i8(5, 2)
+    a.adds_i8(4, 2)
     a.lsls_i(1, 1, 1)
-    a.str_sp(1, 8)
+    a.str_sp(1, 36)
     a.lsrs_i(1, 1, len(MATRIX_COLUMNS))
-    a.bcc("eq", "ms_column")
+    a.bcc("eq", "ms_commit")
     a.subs_i8(4, 2 * len(MATRIX_COLUMNS))
-    a.ldr_sp(0, 4)
-    a.strh_i(0, 4, 28)
-    drive(GPIO_SET, COLUMN_MASKS)   # rest position, any key raises its row
-    a.ldr_sp(0, 0)
+    a.ldr_sp(0, 32)
+    a.strh_i(0, 4, 28)              # MATRIX_STATE.held = held
+    # Columns remain parked LOW (0 uA steady pull-down current while SCTM0 is active)!
+    a.ldr_sp(0, 28)
     a.cmp_i(0, 0)
     a.bcc("eq", "ms_done")
     a.movs_i(0, 1)
+    a.b("ms_done")
+    a.label("ms_abort")
+    a.movs_i(0, 2)                  # 2 = electrical abort -> retain MATRIX_STATE & do NOT advance debounce!
     a.label("ms_done")
-    a.add_sp(12)
+    a.add_sp(44)
     a.pop([4, 5, 6, 7], pc=True)
     a.flush_pool()
 
-    # --- cheap check while keys are down. All free columns are driven
-    # together and must read low, then each held column must read the same
-    # as before. Falls through to a full scan for anything else.
+    # --- Fast poll while SCTM0 is active. Columns are ALREADY parked LOW!
+    # Drives free columns together (must read 0), then checks each held column.
+    # Falls through to atomic patch_matrix_scan() on any change; leaves columns LOW.
+    # Returns r0 = 0 (unchanged), 1 (changed), or 2 (electrical abort -> skip debounce!).
     a.label("patch_matrix_poll")
-    a.push([4, 5, 6, 7], lr=True)
+    a.push([3, 4, 5, 6, 7], lr=True)  # 24 B = exact 8-byte AAPCS SP alignment for bl patch_matrix_scan!
     rows_setup()
-    drive(GPIO_RESET, COLUMN_MASKS)
-    discharge("mp_discharge_free")
-    drive(GPIO_SET)
+    # Ensure rows are low before probing free cols (usually 4 cycles since cols parked LOW)
+    a.ldr_i(3, 5)
+    a.tst(3, 6)
+    a.bcc("eq", "mp_free_probe")
+    discharge_checked("mp_init_dis", "mp_abort")
+    a.label("mp_free_probe")
+    drive(GPIO_SET)                 # drive free columns HIGH
     settle("mp_settle_free")
     a.ldr_i(7, 5)
-    drive(GPIO_RESET)
+    drive(GPIO_RESET)               # immediately park free columns LOW
     a.tst(7, 6)
-    a.bcc("ne", "mp_changed")
-    a.ldrh_i(7, 4, 28)
-    a.lsls_i(7, 7, 16)              # held columns, next one in bit 16
+    a.bcc("ne", "mp_changed")       # new key closed on a free column -> full scan!
+    a.ldrh_i(7, 4, 28)              # held bitmask (14 bits)
+    a.lsls_i(7, 7, 16)
     a.ldr_lbl(0, "matrix_columns")
+    a.movs_i(1, 0)                  # prev_high = 0 (free probe just read 0!)
     a.orrs(7, 7)
     a.b("mp_next")
     a.label("mp_column")
     a.lsrs_i(3, 7, 17)              # carry = this column is held
     a.bcc("lo", "mp_skip")
-    discharge("mp_discharge")
-    a.ldr_i(1, 0)
-    a.ldrh_i(3, 0, 4)
+    a.cmp_i(1, 0)
+    a.bcc("eq", "mp_no_dis")
+    discharge_checked("mp_discharge", "mp_abort")
+    a.label("mp_no_dis")
+    a.ldr_i(1, 0)                   # port
+    a.ldrh_i(3, 0, 4)               # mask
     a.str_i(3, 1, GPIO_SET)
     settle("mp_settle")
-    a.ldr_i(2, 5)
-    a.str_i(3, 1, GPIO_RESET)
+    a.ldr_i(2, 5)                   # read GPIOC->DINR
+    a.str_i(3, 1, GPIO_RESET)       # immediately park column LOW
     a.ands(2, 6)
+    a.mov_r(1, 2)                   # prev_high = r2
     a.ldrh_i(3, 4)
     a.cmp_r(2, 3)
     a.bcc("ne", "mp_changed")
@@ -633,18 +713,235 @@ def emit_matrix(a):
     a.lsls_i(7, 7, 16)
     a.label("mp_next")
     a.bcc("ne", "mp_column")
-    drive(GPIO_SET, COLUMN_MASKS)
-    a.movs_i(0, 0)
-    a.pop([4, 5, 6, 7], pc=True)
+    a.movs_i(0, 0)                  # valid poll, no change; columns stay LOW
+    a.pop([3, 4, 5, 6, 7], pc=True)
+    a.label("mp_abort")
+    a.movs_i(0, 2)                  # electrical abort -> skip debounce step!
+    a.pop([3, 4, 5, 6, 7], pc=True)
     a.label("mp_changed")
     a.bl("patch_matrix_scan")
-    a.pop([4, 5, 6, 7], pc=True)
+    a.pop([3, 4, 5, 6, 7], pc=True)
     a.flush_pool()
     a.align4()
     a.label("matrix_columns")
     for port, bit in MATRIX_COLUMNS:
         a.emit32(GPIO_PORTS[port])
         a.emit32(1 << bit | 2 * port << 16)
+
+    # --- Per-key asym_eager_defer_pk debounce step (runs at ISR / cpsid level).
+    # Advances all active keys by 1 SCTM0 tick and enqueues ordered edges into KEY_FIFO_BUF.
+    # Returns r0 = 1 if any new edge was emitted (or resync set), else 0.
+    a.label("patch_matrix_debounce_step")
+    a.push([4, 5, 6, 7], lr=True)
+    a.sub_sp(20)                    # [0] db_ticks, [4] active_cnt, [8] busy_cnt, [12] emitted, [16] raw_word
+    a.ldr_lit(0, MATRIX_STATE + 40)
+    a.ldrb_i(0, 0, 2)               # db_ticks (20 USB / 10 BLE)
+    a.cmp_i(0, 0)
+    a.bcc("ne", "mds_dbt_ok")
+    a.movs_i(0, DB_TICKS_BLE)       # safe fallback if called before patch_matrix_start
+    a.label("mds_dbt_ok")
+    a.str_sp(0, 0)
+    a.movs_i(0, 0)
+    a.str_sp(0, 4)                  # active_cnt = 0
+    a.str_sp(0, 8)                  # busy_cnt = 0
+    a.str_sp(0, 12)                 # emitted = 0
+    a.ldr_lit(4, DEBOUNCE_CTR)      # r4 = &DEBOUNCE_CTR[col*5 + row]
+    a.ldr_lit(5, MATRIX_STATE)      # r5 = &MATRIX_STATE.rows[col]
+    a.movs_i(6, 0)                  # r6 = col (0..13)
+    a.label("mds_col")
+    a.ldrh_i(0, 5, 0)               # raw_word for this column
+    a.str_sp(0, 16)
+    # Fast-skip completely idle column (raw_word == 0 and all 5 DEBOUNCE_CTR bytes == 0)
+    a.cmp_i(0, 0)
+    a.bcc("ne", "mds_rows")
+    a.ldrb_i(1, 4, 0)
+    a.ldrb_i(2, 4, 1)
+    a.orrs(1, 2)
+    a.ldrb_i(2, 4, 2)
+    a.orrs(1, 2)
+    a.ldrb_i(2, 4, 3)
+    a.orrs(1, 2)
+    a.ldrb_i(2, 4, 4)
+    a.orrs(1, 2)
+    a.bcc("ne", "mds_rows")
+    a.adds_i8(4, 5)
+    a.b("mds_next_col")
+
+    a.label("mds_rows")
+    a.movs_i(7, 0)                  # r7 = row (0..4)
+    a.label("mds_row")
+    a.ldrb_i(2, 4, 0)               # r2 = st = DEBOUNCE_CTR[k]
+    a.ldr_lbl(1, "matrix_rows")
+    a.lsls_i(3, 7, 1)
+    a.adds_r(1, 1, 3)
+    a.ldrh_i(1, 1, 0)               # row bit mask
+    a.ldr_sp(3, 16)                 # raw_word
+    a.ands(3, 1)                    # r3 != 0 iff raw == 1
+    a.cmp_i(2, 0)
+    a.bcc("ne", "mds_active_st")
+    # State 0x00 (IDLE UP): check eager press
+    a.cmp_i(3, 0)
+    a.bcc("eq", "mds_next_row")     # idle & open -> 0 work
+    # EAGER PRESS (0.00 ms delay!): st = 0xC0 | db_ticks, emit PRESS!
+    a.label("mds_eager_press")
+    a.ldr_sp(0, 0)                  # db_ticks
+    a.movs_i(1, 0xC0)
+    a.orrs(0, 1)
+    a.strb_i(0, 4, 0)
+    a.lsls_i(0, 7, 4)               # row << 4
+    a.orrs(0, 6)                    # (row << 4) | col
+    a.movs_i(1, 0x80)
+    a.orrs(0, 1)                    # is_down = 1
+    a.bl("patch_key_fifo_push")
+    a.movs_i(0, 1)
+    a.str_sp(0, 12)                 # emitted = 1
+    a.ldr_sp(0, 4); a.adds_i3(0, 0, 1); a.str_sp(0, 4)  # active_cnt += 1
+    a.ldr_sp(0, 8); a.adds_i3(0, 0, 1); a.str_sp(0, 8)  # busy_cnt += 1
+    a.b("mds_next_row")
+
+    a.label("mds_active_st")
+    a.movs_i(1, 0x80)
+    a.tst(2, 1)
+    a.bcc("eq", "mds_rel_lock")     # log == 0 -> release lockout (0x40|cnt)
+    # log == 1 (logically DOWN)
+    a.movs_i(1, 0x40)
+    a.tst(2, 1)
+    a.bcc("eq", "mds_defer_rel")
+    # State 0xC0|cnt (PRESS-LOCKOUT): decrement cnt ignoring make-bounce
+    a.movs_i(1, 0x3F)
+    a.ands(2, 1)
+    a.subs_i3(2, 2, 1)
+    a.bcc("eq", "mds_lock_done")
+    a.movs_i(1, 0xC0)
+    a.orrs(2, 1)
+    a.strb_i(2, 4, 0)
+    a.ldr_sp(0, 4); a.adds_i3(0, 0, 1); a.str_sp(0, 4)
+    a.ldr_sp(0, 8); a.adds_i3(0, 0, 1); a.str_sp(0, 8)
+    a.b("mds_next_row")
+    a.label("mds_lock_done")
+    a.movs_i(2, 0x80)               # STABLE DOWN
+    a.strb_i(2, 4, 0)
+    a.ldr_sp(0, 4); a.adds_i3(0, 0, 1); a.str_sp(0, 4)
+    # Invariant: if finger already released during press-lockout (raw == 0), keep db_busy != 0
+    # so the next SCTM0 tick immediately begins 5.00 ms defer-release counting!
+    a.cmp_i(3, 0)
+    a.bcc("ne", "mds_next_row")
+    a.ldr_sp(0, 8); a.adds_i3(0, 0, 1); a.str_sp(0, 8)
+    a.b("mds_next_row")
+
+    # State 0x80|cnt (STABLE DOWN / DEFER-RELEASE)
+    a.label("mds_defer_rel")
+    a.cmp_i(3, 0)
+    a.bcc("eq", "mds_raw_open")
+    # raw == 1: reset any partial release count back to 0 (squashes false-open chatter!)
+    a.movs_i(2, 0x80)
+    a.strb_i(2, 4, 0)
+    a.ldr_sp(0, 4); a.adds_i3(0, 0, 1); a.str_sp(0, 4)
+    a.b("mds_next_row")
+    a.label("mds_raw_open")
+    a.movs_i(1, 0x3F)
+    a.ands(2, 1)
+    a.adds_i3(2, 2, 1)              # cnt += 1
+    a.ldr_sp(0, 0)                  # db_ticks (5.00 ms)
+    a.cmp_r(2, 0)
+    a.bcc("hs", "mds_confirm_rel")
+    a.movs_i(1, 0x80)
+    a.orrs(2, 1)
+    a.strb_i(2, 4, 0)
+    a.ldr_sp(0, 4); a.adds_i3(0, 0, 1); a.str_sp(0, 4)
+    a.ldr_sp(0, 8); a.adds_i3(0, 0, 1); a.str_sp(0, 8)
+    a.b("mds_next_row")
+    a.label("mds_confirm_rel")
+    # Confirmed 5.00 ms uninterrupted open -> RELEASE + 5.00 ms release-lockout!
+    a.movs_i(1, 0x40)
+    a.orrs(0, 1)                    # 0x40 | db_ticks
+    a.strb_i(0, 4, 0)
+    a.lsls_i(0, 7, 4)               # row << 4
+    a.orrs(0, 6)                    # is_down = 0
+    a.bl("patch_key_fifo_push")
+    a.movs_i(0, 1)
+    a.str_sp(0, 12)                 # emitted = 1
+    a.ldr_sp(0, 4); a.adds_i3(0, 0, 1); a.str_sp(0, 4)
+    a.ldr_sp(0, 8); a.adds_i3(0, 0, 1); a.str_sp(0, 8)
+    a.b("mds_next_row")
+
+    # State 0x40|cnt (RELEASE-LOCKOUT): decrement cnt ignoring break-bounce
+    a.label("mds_rel_lock")
+    a.movs_i(1, 0x3F)
+    a.ands(2, 1)
+    a.subs_i3(2, 2, 1)
+    a.bcc("eq", "mds_rel_done")
+    a.movs_i(1, 0x40)
+    a.orrs(2, 1)
+    a.strb_i(2, 4, 0)
+    a.ldr_sp(0, 4); a.adds_i3(0, 0, 1); a.str_sp(0, 4)
+    a.ldr_sp(0, 8); a.adds_i3(0, 0, 1); a.str_sp(0, 8)
+    a.b("mds_next_row")
+    a.label("mds_rel_done")
+    # Invariant: if user already re-pressed during release-lockout (raw != 0),
+    # immediately accept the new EAGER PRESS at exact 5.00 ms!
+    a.cmp_i(3, 0)
+    a.bcc("eq", "mds_rel_clear")
+    a.b("mds_eager_press")
+    a.label("mds_rel_clear")
+    a.movs_i(2, 0)
+    a.strb_i(2, 4, 0)               # back to IDLE UP (0x00)
+
+    a.label("mds_next_row")
+    a.adds_i8(4, 1)
+    a.adds_i3(7, 7, 1)
+    a.cmp_i(7, len(MATRIX_ROWS))
+    a.bcc("eq", "mds_next_col")
+    a.b("mds_row")
+
+    a.label("mds_next_col")
+    a.adds_i8(5, 2)
+    a.adds_i3(6, 6, 1)
+    a.cmp_i(6, len(MATRIX_COLUMNS))
+    a.bcc("eq", "mds_finish")
+    a.b("mds_col")
+    a.label("mds_finish")
+
+    a.ldr_lit(1, MATRIX_STATE + 40)
+    a.ldr_sp(0, 4)
+    a.strb_i(0, 1, 3)               # MATRIX_STATE.db_active = active_cnt
+    a.ldr_lit(1, KEY_FIFO_HDR)
+    a.ldr_sp(0, 8)
+    a.strb_i(0, 1, 3)               # KEY_FIFO_HDR.db_busy = busy_cnt
+    a.ldr_sp(0, 12)                 # return emitted
+    a.add_sp(20)
+    a.pop([4, 5, 6, 7], pc=True)
+
+    # Leaf helper: push 1-byte event r0 into KEY_FIFO_BUF (clobbers r1..r3).
+    a.label("patch_key_fifo_push")
+    a.ldr_lit(1, KEY_FIFO_HDR)
+    a.ldrb_i(2, 1, 1)               # wr
+    a.adds_i3(3, 2, 1)
+    a.movs_i(2, 31)
+    a.ands(3, 2)                    # next_wr = (wr + 1) & 31
+    a.ldrb_i(2, 1, 0)               # rd
+    a.cmp_r(3, 2)
+    a.bcc("eq", "pkfp_full")
+    a.ldrb_i(2, 1, 1)               # old wr
+    a.ldr_lit(1, KEY_FIFO_BUF)
+    a.strb_r(0, 1, 2)
+    a.ldr_lit(1, KEY_FIFO_HDR)
+    a.strb_i(3, 1, 1)
+    a.bx_lr()
+    a.label("pkfp_full")
+    # Atomically flush stale pre-overflow edges so NO older KEY_DOWN can ever outlive a dropped KEY_UP!
+    a.movs_i(2, 0)
+    a.strb_i(2, 1, 0)               # rd = 0
+    a.strb_i(2, 1, 1)               # wr = 0
+    a.movs_i(2, 1)
+    a.strb_i(2, 1, 2)               # resync = 1
+    a.bx_lr()
+    a.flush_pool()
+    a.align4()
+    a.label("matrix_rows")
+    for bit in MATRIX_ROWS:
+        a.emit16(1 << bit)
+    a.emit16(0)
 
     # --- timer on, row interrupts off. Interrupts masked or at interrupt level.
     a.label("patch_matrix_start")
@@ -662,11 +959,15 @@ def emit_matrix(a):
     a.str_i(2, 1)
     a.str_i(3, 1, 4)                # clear stale row EDGEFLGR / EDGESR
     a.str_i(3, 1, 8)
-    a.ldr_lit(1, CKCU + 0x30)
+    a.ldr_lit(1, CKCU + 0x24)
     a.ldr_i(2, 1)
+    a.movs_i(3, 5)                  # keep FMCEN|SRAMEN active while SCTM0 wakes 2-4 kHz
+    a.orrs(2, 3)
+    a.str_i(2, 1)
+    a.ldr_i(2, 1, 0x0C)             # CKCU + 0x30 (APBCCR1)
     a.lsls_i(3, 0, 28)
     a.orrs(2, 3)
-    a.str_i(2, 1)                   # SCTM0 clock
+    a.str_i(2, 1, 0x0C)             # SCTM0 clock
     a.ldr_lit(1, 0xE000E100)
     a.lsls_i(3, 0, SCTM0_IRQ)
     a.str_i(3, 1)
@@ -674,10 +975,14 @@ def emit_matrix(a):
     a.ldr_lit(2, 0x20000000)
     a.ldrb_i(2, 2, 1)               # USB connected flag (0x9476)
     a.ldr_lit(3, MATRIX_PERIOD_USB - 1)
+    a.movs_i(4, DB_TICKS_USB)
     a.cmp_i(2, 0)
     a.bcc("ne", "mst_usb")
     a.ldr_lit(3, MATRIX_PERIOD_BLE - 1)
+    a.movs_i(4, DB_TICKS_BLE)
     a.label("mst_usb")
+    a.ldr_lit(2, MATRIX_STATE + 40)
+    a.strb_i(4, 2, 2)               # MATRIX_STATE.db_ticks = 20 (USB) or 10 (BLE)
     a.str_i(3, 1, 0x14)             # CRR
     a.movs_i(2, 0)
     a.str_i(2, 1, 0x0C)             # CNTR
@@ -687,9 +992,10 @@ def emit_matrix(a):
     a.subs_i8(1, 0x64)
     a.str_i(0, 1)                   # CTR.TME
     a.pop([4], pc=True)
+    a.flush_pool()
 
-    # --- timer off, row interrupts on. Interrupts masked. r0 = 1 when a key
-    # went down in between, sampling has then been started again.
+    # --- timer off, drive all columns HIGH + settle, row interrupts on. Interrupts masked.
+    # Returns r0 = 1 if a key went down while parking (restarts, scans & debounces immediately).
     a.label("patch_matrix_rest")
     a.push([4], lr=True)
     a.ldr_lit(4, MATRIX_STATE)
@@ -713,9 +1019,12 @@ def emit_matrix(a):
     a.lsls_i(3, 0, SCTM0_IRQ)
     a.str_i(3, 1)
     a.label("mre_stopped")
+    # Drive all 14 columns HIGH for EXTI wake and wait 3.5 us settle before clearing EXTI flags!
+    drive(GPIO_SET, COLUMN_MASKS)
+    settle("mre_settle")
     a.ldr_lit(1, 0x40024040)
     a.ldr_lit(3, ROW_MASK)
-    a.str_i(3, 1, 4)                # drop edges made by our own scans
+    a.str_i(3, 1, 4)                # drop edges made by driving columns HIGH
     a.str_i(3, 1, 8)
     a.ldr_i(2, 1)
     a.orrs(2, 3)
@@ -726,14 +1035,38 @@ def emit_matrix(a):
     a.bcc("eq", "mre_done")
     a.bl("patch_matrix_start")
     a.bl("patch_matrix_scan")
+    a.cmp_i(0, 2)
+    a.bcc("eq", "mre_ret1")         # electrical abort -> keep SCTM0 running, skip debounce on stale rows!
+    a.bl("patch_matrix_debounce_step")
+    a.label("mre_ret1")
     a.movs_i(0, 1)
     a.label("mre_done")
     a.pop([4], pc=True)
     a.flush_pool()
 
+    # Helper: check if completely idle (held==0, db_active==0, count==0, fifo empty, resync==0).
+    # Returns r0 = 0 if idle, nonzero if anything still active. Clobbers r1..r3.
+    a.label("patch_matrix_is_busy")
+    a.ldr_lit(1, MATRIX_STATE)
+    a.ldrh_i(0, 1, 28)              # held
+    a.ldr_lit(2, MATRIX_STATE + 40)
+    a.ldrb_i(2, 2, 3)               # db_active
+    a.orrs(0, 2)
+    a.ldr_lit(2, 0x200019B4)        # count (accepted keys down)
+    a.ldrb_i(2, 2, 0)
+    a.orrs(0, 2)
+    a.ldr_lit(1, KEY_FIFO_HDR)
+    a.ldrb_i(2, 1, 0)               # rd
+    a.ldrb_i(3, 1, 1)               # wr
+    a.eors(2, 3)
+    a.orrs(0, 2)
+    a.ldrb_i(2, 1, 2)               # resync
+    a.orrs(0, 2)
+    a.bx_lr()
+    a.flush_pool()
+
     # Hook 54 @ 0xA260: a row rose while the matrix was at rest.
-    # Idempotent if a second EXTI group (EXTI0_1 / EXTI2_3 / EXTI4_15) was
-    # already pending on a simultaneous multi-key chord.
+    # Idempotent if a second EXTI group was already pending on a multi-key chord.
     a.label("patch_matrix_exti")
     a.push([4], lr=True)
     a.ldr_lit(4, MATRIX_STATE)
@@ -742,6 +1075,19 @@ def emit_matrix(a):
     a.bcc("ne", "me_active")
     a.bl("patch_matrix_start")
     a.bl("patch_matrix_scan")
+    a.cmp_i(0, 2)
+    a.bcc("eq", "me_done")          # unsettled discharge -> keep SCTM0 running, retry on next tick!
+    a.bl("patch_matrix_debounce_step")
+    a.mov_r(4, 0)                   # r4 = emitted
+    a.cmp_i(4, 0)
+    a.bcc("ne", "me_wake")
+    a.bl("patch_matrix_is_busy")
+    a.cmp_i(0, 0)
+    a.bcc("ne", "me_done")
+    a.bl("patch_matrix_rest")       # noise glitch vanished -> back to rest without waking KeyMatrix!
+    a.cmp_i(0, 0)
+    a.bcc("eq", "me_done")
+    a.label("me_wake")
     a.movs_i(0, 1)
     a.bl(0x00A500)
     a.pop([4], pc=True)
@@ -755,19 +1101,54 @@ def emit_matrix(a):
     a.str_i(3, 1, 4)                # clear EDGEFLGR / EDGESR
     a.str_i(3, 1, 8)
     a.bl("patch_matrix_scan")
+    a.cmp_i(0, 1)
+    a.bcc("ne", "me_done")          # skip if unchanged (0) or aborted (2)
+    a.bl("patch_matrix_debounce_step")
     a.cmp_i(0, 0)
     a.bcc("eq", "me_done")
+    a.movs_i(0, 1)
     a.bl(0x00A500)
     a.label("me_done")
     a.pop([4], pc=True)
+    a.flush_pool()
 
-    # SCTM0 interrupt, vector 29.
+    # SCTM0 interrupt, vector 29 (4 kHz USB / 2 kHz BLE).
     a.label("patch_matrix_timer")
     a.push([4], lr=True)
     a.ldr_lit(1, SCTM0 + 0x7C)
     a.movs_i(0, 0)
-    a.str_i(0, 1)                   # write 0 clears
-    a.bl("patch_matrix_poll")
+    a.str_i(0, 1)                   # write 0 clears INTSR
+    a.bl("patch_matrix_poll")       # r0 = 0 (same), 1 (changed), 2 (electrical abort!)
+    a.movs_i(4, 0)                  # wake = 0
+    a.cmp_i(0, 2)
+    a.bcc("eq", "mt_chk_tick")      # NEVER step debounce or rest on an aborted electrical sample!
+    a.mov_r(4, 0)
+    a.ldr_lit(1, KEY_FIFO_HDR)
+    a.ldrb_i(2, 1, 3)               # db_busy (any key timer running?)
+    a.orrs(4, 2)
+    a.movs_i(0, 0)                  # wake = 0
+    a.cmp_i(4, 0)
+    a.bcc("eq", "mt_chk_rest")      # steady held key (changed==0 && db_busy==0) -> 0 debounce work!
+    a.bl("patch_matrix_debounce_step")
+    a.mov_r(4, 0)                   # r4 = emitted
+    a.ldr_lit(1, KEY_FIFO_HDR)
+    a.ldrb_i(2, 1, 0)
+    a.ldrb_i(3, 1, 1)
+    a.eors(2, 3)
+    a.orrs(4, 2)
+    a.ldrb_i(2, 1, 2)
+    a.orrs(4, 2)
+    a.mov_r(0, 4)                   # wake if emitted or FIFO non-empty or resync
+    a.label("mt_chk_rest")
+    a.mov_r(4, 0)                   # preserve wake in r4
+    a.cmp_i(4, 0)
+    a.bcc("ne", "mt_chk_tick")
+    a.bl("patch_matrix_is_busy")
+    a.cmp_i(0, 0)
+    a.bcc("ne", "mt_chk_tick")
+    a.bl("patch_matrix_rest")       # all keys up & lockouts done -> return to EXTI rest right here!
+    a.orrs(4, 0)
+    a.label("mt_chk_tick")
     a.ldr_lit(1, RTOS_CLOCK)
     a.ldrh_i(1, 1)                  # full 16-bit RTOS tick
     a.ldr_lit(2, MATRIX_STATE)
@@ -775,131 +1156,271 @@ def emit_matrix(a):
     a.cmp_r(1, 3)
     a.bcc("eq", "mt_same_tick")
     a.strh_i(1, 2, 40)
-    a.ldrb_i(2, 2, 31)              # needs_tick
-    a.orrs(0, 2)
+    a.ldrb_i(2, 2, 31)              # needs_tick (special hold keys only)
+    a.orrs(4, 2)
     a.label("mt_same_tick")
-    a.cmp_i(0, 0)
+    a.cmp_i(4, 0)
     a.bcc("eq", "mt_done")
+    a.movs_i(0, 1)
     a.lsls_i(0, 0, 15)              # event 0x8000
     a.bl(0x00A500)
     a.label("mt_done")
+    # Anti-livelock guard: if extreme 14-column slow-RC scan consumed >= 1 full period
+    # (SCTM0->INTSR already re-latched), reset CNTR=0 & clear INTSR/ICPR so Thread KeyMatrix
+    # ALWAYS gets a clean slice to drain KEY_FIFO_BUF (0 cycles / 0 drift in normal use!).
+    a.ldr_lit(1, MATRIX_STATE)
+    a.ldrb_i(0, 1, 30)
+    a.cmp_i(0, 0)
+    a.bcc("eq", "mt_exit")
+    a.ldr_lit(1, SCTM0 + 0x7C)
+    a.ldr_i(0, 1, 0)                # INTSR
+    a.cmp_i(0, 0)
+    a.bcc("eq", "mt_exit")
+    a.movs_i(0, 0)
+    a.str_i(0, 1, 4)                # CNTR = 0
+    a.str_i(0, 1, 0)                # clear INTSR
+    a.movs_i(0, 1)
+    a.lsls_i(0, 0, SCTM0_IRQ)
+    a.ldr_lit(1, 0xE000E280)        # NVIC_ICPR
+    a.str_i(0, 1, 0)
+    a.label("mt_exit")
     a.pop([4], pc=True)
+    a.flush_pool()
 
-    # Hook 55 @ 0x713E: apply the latest sample to the 70 key records.
-    # Same eager debounce as stock 0x7068: accept a change at once when the
-    # key has been in its previous state for more than one tick.
+    # Hook 55 @ 0x713E: O(1) drain of ordered debounced edges from KEY_FIFO_BUF.
+    # Never collapses two transitions of the same key before Thread Keyboard Driver
+    # clears bit 1 (changed); atomically checks resync under PRIMASK so pre-overflow
+    # entries can NEVER outlive a dropped edge.
     a.label("patch_matrix_update")
     a.push([4, 5, 6, 7], lr=True)
-    a.sub_sp(16)                    # [0] now, [4] rows of this column, [8] column, [12] needs_tick
-    # Atomic 28-byte snapshot of rows[14] so all 14 columns come from one scan.
-    a.cpsid_i()
-    a.ldr_lit(0, MATRIX_STATE)
-    a.ldr_lit(1, MATRIX_SNAP)
-    for off in range(0, 28, 4):
-        a.ldr_i(2, 0, off)
-        a.str_i(2, 1, off)
-    a.cpsie_i()
+    a.sub_sp(12)                    # [0] now, [4] requeue, [8] fast_flags
     a.ldr_lit(0, RTOS_CLOCK)
     a.ldrh_i(0, 0)
     a.str_sp(0, 0)
     a.ldr_lit(1, 0x200019B6)
-    a.strh_i(0, 1, 2)
-    a.movs_i(7, 0)
-    a.str_sp(7, 12)
-    a.ldr_lit(6, 0x2000176C + 11)   # key record + 11
-    a.label("mu_column")
-    a.ldr_lit(0, MATRIX_SNAP)
-    a.lsls_i(1, 7, 1)
-    a.adds_r(0, 0, 1)
-    a.ldrh_i(0, 0)
-    a.str_sp(0, 4)
-    a.str_sp(6, 8)
-    a.ldr_lbl(5, "matrix_rows")
-    a.label("mu_row")
-    a.ldrh_i(1, 5)                  # row bit, 0 ends the list
-    a.cmp_i(1, 0)
-    a.bcc("eq", "mu_next_column")
-    a.ldrb_i(4, 6, 4)               # flags: 1 down, 2 changed
-    a.ldr_sp(0, 4)
-    a.ands(0, 1)
-    a.bcc("eq", "mu_up")
-    a.lsrs_i(0, 4, 1)
-    a.bcc("hs", "mu_next_row")      # down, and it was
-    a.ldrb_i(2, 6, 2)               # last release
-    a.ldrb_i(3, 6, 3)
-    a.b("mu_elapsed")
-    a.label("mu_up")
-    a.lsrs_i(0, 4, 1)
-    a.bcc("lo", "mu_next_row")      # up, and it was
-    a.ldrb_i(2, 6)                  # last press
-    a.ldrb_i(3, 6, 1)
-    a.label("mu_elapsed")
-    a.lsls_i(3, 3, 8)
+    a.strh_i(0, 1, 2)               # [0x200019B8] = now (stock 0x7068 convention)
+    a.movs_i(0, 0)
+    a.str_sp(0, 4)                  # requeue = 0
+    a.str_sp(0, 8)                  # fast_flags = 0
+
+    # 1) Drain ordered transitions from KEY_FIFO_BUF (atomic resync/rd/wr check!)
+    a.label("mu_fifo_loop")
+    a.ldr_lit(4, KEY_FIFO_HDR)
+    a.cpsid_i()
+    a.ldrb_i(0, 4, 2)               # resync?
+    a.cmp_i(0, 0)
+    a.bcc("ne", "mu_fifo_unlock_done")
+    a.ldrb_i(5, 4, 0)               # rd
+    a.ldrb_i(1, 4, 1)               # wr
+    a.cmp_r(5, 1)
+    a.bcc("eq", "mu_fifo_unlock_done")
+    a.ldr_lit(1, KEY_FIFO_BUF)
+    a.ldrb_r(7, 1, 5)               # ev = (is_down<<7)|(row<<4)|col
+    a.movs_i(1, 0x0F)
+    a.mov_r(2, 7)
+    a.ands(2, 1)                    # col (0..13)
+    a.lsrs_i(3, 7, 4)
+    a.movs_i(1, 7)
+    a.ands(3, 1)                    # row (0..4)
+    # rec = 0x2000176C + row * 0x70 + col * 8
+    a.lsls_i(1, 3, 3)               # row * 8
+    a.subs_r(1, 1, 3)               # row * 7
+    a.lsls_i(1, 1, 4)               # row * 0x70
+    a.lsls_i(2, 2, 3)               # col * 8
+    a.adds_r(1, 1, 2)
+    a.ldr_lit(6, 0x2000176C)
+    a.adds_r(6, 6, 1)               # r6 = key_record
+    a.ldrb_i(1, 6, 15)              # flags
+    a.movs_i(2, 2)
+    a.tst(1, 2)
+    a.bcc("ne", "mu_requeue_unlock") # prior edge on this same key not yet consumed -> defer!
+    # Advance rd atomically while PRIMASK held (prevents preemption race with pkfp_full!)
+    a.adds_i3(5, 5, 1)
+    a.movs_i(2, 31)
+    a.ands(5, 2)
+    a.strb_i(5, 4, 0)
+    a.cpsie_i()
+    a.ldrb_i(2, 6, 10)              # special key mask (+10)
+    a.cmp_i(2, 0)
+    a.bcc("eq", "mu_ev_plain")
+    a.ldr_sp(2, 8)
+    a.movs_i(3, 0x80)
+    a.orrs(2, 3)                    # force_slow = 0x80 (special key touched)
+    a.str_sp(2, 8)
+    a.label("mu_ev_plain")
+    a.lsrs_i(7, 7, 7)               # r7 = is_down (0 or 1)
+    a.movs_i(2, 1)
+    a.mov_r(3, 1)
+    a.ands(3, 2)                    # old_down
+    a.cmp_r(3, 7)
+    a.bcc("eq", "mu_fifo_loop")     # already in target state
+    a.eors(1, 2)                    # flip bit 0 (down)
+    a.movs_i(2, 2)
+    a.orrs(1, 2)                    # set bit 1 (changed)
+    a.strb_i(1, 6, 15)
+    # Record fast-dispatch flags in [sp+8]: bit 0 = any_changed, bit 1 = any_press
+    a.ldr_sp(2, 8)
+    a.movs_i(3, 1)
     a.orrs(2, 3)
-    a.ldr_sp(0, 0)
-    a.subs_r(3, 0, 2)
-    a.uxth(3, 3)
-    a.cmp_i(3, 1)
-    a.bcc("ls", "mu_bounce")
-    a.movs_i(1, 1)
-    a.eors(4, 1)
-    a.movs_i(1, 2)
-    a.orrs(4, 1)
-    a.strb_i(4, 6, 4)
-    a.lsrs_i(3, 0, 8)
-    a.ldr_lit(2, 0x200019B4)        # number of keys down
-    a.ldrb_i(1, 2)
-    a.lsrs_i(4, 4, 1)
-    a.bcc("lo", "mu_released")
-    a.strb_i(0, 6)
-    a.strb_i(3, 6, 1)
+    a.cmp_i(7, 0)
+    a.bcc("eq", "mu_ff_st")
+    a.movs_i(3, 2)
+    a.orrs(2, 3)
+    a.label("mu_ff_st")
+    a.str_sp(2, 8)
+    a.ldr_sp(0, 0)                  # now
+    a.lsrs_i(3, 0, 8)               # now >> 8
+    a.ldr_lit(2, 0x200019B4)
+    a.ldrb_i(1, 2, 0)               # count
+    a.cmp_i(7, 0)
+    a.bcc("eq", "mu_ev_rel")
+    a.strb_i(0, 6, 11)              # last_press
+    a.strb_i(3, 6, 12)
     a.ldr_lit(3, 0x200019B6)
-    a.strh_i(0, 3)                  # time of the latest press
+    a.strh_i(0, 3, 0)               # latest_press
     a.adds_i3(1, 1, 1)
-    a.b("mu_count")
-    a.label("mu_released")
-    a.strb_i(0, 6, 2)
-    a.strb_i(3, 6, 3)
+    a.strb_i(1, 2, 0)
+    a.b("mu_fifo_loop")
+    a.label("mu_ev_rel")
+    a.strb_i(0, 6, 13)              # last_release
+    a.strb_i(3, 6, 14)
     a.cmp_i(1, 0)
-    a.bcc("eq", "mu_next_row")
+    a.bcc("eq", "mu_fifo_loop")
     a.subs_i3(1, 1, 1)
-    a.label("mu_count")
-    a.strb_i(1, 2)
-    a.b("mu_next_row")
-    a.label("mu_bounce")
-    a.movs_i(1, 1)
-    a.str_sp(1, 12)
-    a.label("mu_next_row")
-    a.subs_i3(1, 6, 1)
-    a.ldrb_i(1, 1)                  # key with a tap, hold or repeat function?
-    a.cmp_i(1, 0)
-    a.bcc("eq", "mu_plain")
-    a.ldrb_i(4, 6, 4)
-    a.movs_i(1, 0x73)               # down, changed or still being timed
-    a.tst(4, 1)
-    a.bcc("eq", "mu_plain")
-    a.movs_i(1, 1)
-    a.str_sp(1, 12)
-    a.label("mu_plain")
+    a.strb_i(1, 2, 0)
+    a.b("mu_fifo_loop")
+
+    a.label("mu_requeue_unlock")
+    a.cpsie_i()
+    a.movs_i(0, 1)
+    a.str_sp(0, 4)                  # requeue = 1
+    a.b("mu_chk_special")
+
+    a.label("mu_fifo_unlock_done")
+    a.cpsie_i()
+
+    # 2) Authoritative resync fallback if KEY_FIFO ever overflowed (atomically flushes rd/wr/resync!)
+    a.label("mu_fifo_done")
+    a.ldr_lit(4, KEY_FIFO_HDR)
+    a.cpsid_i()
+    a.ldrb_i(0, 4, 2)               # resync?
+    a.cmp_i(0, 0)
+    a.bcc("eq", "mu_no_resync")
+    a.movs_i(0, 0)
+    a.strb_i(0, 4, 0)               # atomically discard any pre-overflow stale FIFO entries!
+    a.strb_i(0, 4, 1)
+    a.strb_i(0, 4, 2)
+    a.cpsie_i()
+    a.b("mu_do_resync")
+    a.label("mu_no_resync")
+    a.cpsie_i()
+    a.b("mu_chk_special")
+    a.label("mu_do_resync")
+    a.movs_i(0, 0x80)
+    a.str_sp(0, 8)                  # force slow path & needs_tick refresh on resync!
+    a.ldr_lit(4, DEBOUNCE_CTR)
+    a.movs_i(7, 0)                  # col = 0..13
+    a.label("mu_rs_col")
+    a.lsls_i(0, 7, 3)               # col * 8
+    a.ldr_lit(6, 0x2000176C)
+    a.adds_r(6, 6, 0)               # rec(row=0, col)
+    a.movs_i(5, 0)                  # row = 0..4
+    a.label("mu_rs_row")
+    a.ldrb_i(0, 4, 0)
+    a.lsrs_i(0, 0, 7)               # target_down
+    a.ldrb_i(1, 6, 15)              # flags
+    a.movs_i(2, 1)
+    a.mov_r(3, 1)
+    a.ands(3, 2)                    # cur_down
+    a.cmp_r(0, 3)
+    a.bcc("eq", "mu_rs_next")
+    a.movs_i(2, 2)
+    a.tst(1, 2)
+    a.bcc("eq", "mu_rs_apply")
+    a.ldr_lit(2, KEY_FIFO_HDR)
+    a.movs_i(3, 1)
+    a.strb_i(3, 2, 2)               # keep resync=1 until next pass
+    a.str_sp(3, 4)                  # requeue=1
+    a.b("mu_rs_next")
+    a.label("mu_rs_apply")
+    a.movs_i(2, 1)
+    a.eors(1, 2)
+    a.movs_i(2, 2)
+    a.orrs(1, 2)
+    a.strb_i(1, 6, 15)
+    a.ldr_sp(2, 0)                  # now
+    a.lsrs_i(3, 2, 8)
+    a.ldr_lit(1, 0x200019B4)
+    a.cmp_i(0, 0)
+    a.bcc("eq", "mu_rs_rel")
+    a.strb_i(2, 6, 11); a.strb_i(3, 6, 12)
+    a.ldrb_i(0, 1, 0); a.adds_i3(0, 0, 1); a.strb_i(0, 1, 0)
+    a.b("mu_rs_next")
+    a.label("mu_rs_rel")
+    a.strb_i(2, 6, 13); a.strb_i(3, 6, 14)
+    a.ldrb_i(0, 1, 0)
+    a.cmp_i(0, 0)
+    a.bcc("eq", "mu_rs_next")
+    a.subs_i3(0, 0, 1); a.strb_i(0, 1, 0)
+    a.label("mu_rs_next")
+    a.adds_i8(4, 1)
     a.adds_i8(6, 0x70)
-    a.adds_i8(5, 2)
-    a.b("mu_row")
-    a.label("mu_next_column")
-    a.ldr_sp(6, 8)
-    a.adds_i8(6, 8)
+    a.adds_i3(5, 5, 1)
+    a.cmp_i(5, len(MATRIX_ROWS))
+    a.bcc("ne", "mu_rs_row")
     a.adds_i3(7, 7, 1)
     a.cmp_i(7, len(MATRIX_COLUMNS))
-    a.bcc("ne", "mu_column")
+    a.bcc("ne", "mu_rs_col")
 
-    # Back to rest once nothing is down, neither sampled nor accepted.
-    a.cpsid_i()
+    # 3) Refresh needs_tick ONLY when a special key (+10 != 0) was touched or was already watching!
+    a.label("mu_chk_special")
     a.ldr_lit(4, MATRIX_STATE)
-    a.ldrh_i(0, 4, 28)
-    a.ldr_lit(2, 0x200019B4)
-    a.ldrb_i(1, 2)
-    a.ldr_sp(3, 12)
-    a.strb_i(3, 4, 31)              # needs_tick at MATRIX_STATE + 31
-    a.orrs(0, 1)
+    a.ldrb_i(0, 4, 31)              # current needs_tick
+    a.ldr_sp(1, 8)                  # fast_flags (bit 7 = force_slow)
+    a.movs_i(2, 0x80)
+    a.tst(1, 2)
+    a.bcc("ne", "mu_do_special")
+    a.cmp_i(0, 0)
+    a.bcc("eq", "mu_store_ff")      # plain typing fast path -> skip 70-key scan completely!
+    a.orrs(1, 2)                    # needs_tick was 1 -> force slow path for this pass too
+    a.str_sp(1, 8)
+    a.label("mu_do_special")
+    a.movs_i(0, 0)                  # new_needs_tick = 0
+    a.ldr_lit(6, 0x2000176C)
+    a.movs_i(5, 5)                  # 5 rows
+    a.label("mu_sp_row")
+    a.movs_i(7, 14)                 # 14 cols
+    a.label("mu_sp_col")
+    a.ldrb_i(1, 6, 10)
+    a.cmp_i(1, 0)
+    a.bcc("eq", "mu_sp_next")
+    a.ldrb_i(2, 6, 15)
+    a.movs_i(3, 0x73)
+    a.tst(2, 3)
+    a.bcc("eq", "mu_sp_next")
+    a.movs_i(0, 1)
+    a.b("mu_sp_store")
+    a.label("mu_sp_next")
+    a.adds_i8(6, 8)
+    a.subs_i3(7, 7, 1)
+    a.bcc("ne", "mu_sp_col")
+    a.subs_i3(5, 5, 1)
+    a.bcc("ne", "mu_sp_row")
+    a.label("mu_sp_store")
+    a.strb_i(0, 4, 31)
+    a.label("mu_store_ff")
+    a.ldr_sp(0, 8)
+    a.ldr_lit(1, KM_FAST_FLAGS)
+    a.strb_i(0, 1, 0)
+
+    # 4) Return to EXTI rest once raw, debounce, accepted count & FIFO are all idle.
+    a.label("mu_rest_chk")
+    a.cpsid_i()
+    a.ldr_sp(0, 4)                  # requeue?
+    a.cmp_i(0, 0)
+    a.bcc("ne", "mu_signal")        # keep SCTM0 & re-signal KeyMatrix!
+    a.bl("patch_matrix_is_busy")
+    a.cmp_i(0, 0)
     a.bcc("ne", "mu_stay")
     a.bl("patch_matrix_rest")
     a.b("mu_signal")
@@ -909,27 +1430,46 @@ def emit_matrix(a):
     a.cpsie_i()
     a.cmp_i(0, 0)
     a.bcc("eq", "mu_done")
-    a.bl(0x00A500)                  # its exit enables interrupts unconditionally
+    a.movs_i(0, 1)
+    a.lsls_i(0, 0, 15)              # event 0x8000
+    a.bl(0x00A500)
     a.label("mu_done")
     a.movs_i(0, 0)
-    a.add_sp(16)
+    a.add_sp(12)
     a.pop([4, 5, 6, 7], pc=True)
     a.flush_pool()
-    a.align4()
-    a.label("matrix_rows")
-    for bit in MATRIX_ROWS:
-        a.emit16(1 << bit)
-    a.emit16(0)
+
+    # Hook 68 @ 0x00A5AC: O(1) Thread KeyMatrix plain-key fast dispatch!
+    # Replaces 5,607-cycle (116.8 us) 70-key scan loop whenever no +10!=0 special key is active
+    # or touched; falls straight back to unmodified stock loop at 0x00A7E2 for all FN/TAP/BT/dual-role.
+    # Entered via BL @ 0x00A5AC with r4=r5=r6=r7=0; tail-jumps to 0x00A79E (fast) or 0x00A7E2 (slow).
+    a.label("patch_km_fast_dispatch")
+    a.ldr_lit(1, KM_FAST_FLAGS)
+    a.ldrb_i(0, 1, 0)
+    a.movs_i(2, 0)
+    a.strb_i(2, 1, 0)
+    a.movs_i(2, 0x80)
+    a.tst(0, 2)
+    a.bcc("ne", "kmfd_slow")
+    a.movs_i(2, 1)
+    a.mov_r(4, 0)
+    a.ands(4, 2)                    # r4 = any_normal_changed
+    a.lsrs_i(6, 0, 1)
+    a.ands(6, 2)                    # r6 = any_new_press
+    a.movs_i(7, 0)                  # r7 = any_fn_changed = 0
+    a.ldr_lit(3, 0x0000A79F)        # tail-jump directly to post-scan signal dispatch @ 0x00A79E!
+    a.bx(3)
+    a.label("kmfd_slow")
+    a.movs_i(0, 0)                  # stock: mov r0, r4 (r4 == 0)
+    a.ldr_lit(3, 0x0000A7E3)        # tail-jump to stock 70-key loop @ 0x00A7E2!
+    a.bx(3)
+    a.flush_pool()
 
     # Hook 56 @ 0xF3F8 and 0xF444: runs AFTER SPI Flash (0x9C34) and LED rail
     # (0xF0BA) are awake. Re-enables row EXTI, picks up a key still held from
-    # deep sleep, and signals KeyMatrix (prio 4) so the keypress preempts Misc
-    # (prio 2) before any low-priority BLE status queries can occupy UART TX.
+    # deep sleep, and signals KeyMatrix (prio 4) so the keypress preempts Misc.
     a.label("patch_matrix_wake")
     a.push([4], lr=True)
-    # Clear sleep_ctx.in_sleep (0x2000272C) & ble_ack (0x20002730) FIRST, before
-    # 0x00A3CC re-enables row EXTI or 0x00A500 wakes KeyMatrix (prio 4), so Thread
-    # Uart (prio 5) transmits the waking HID report immediately (no 20 ms delay!).
     a.ldr_lit(1, 0x20002700)
     a.movs_i(2, 0)
     a.movs_i(3, 0x2C)
@@ -946,7 +1486,6 @@ def emit_matrix(a):
     a.bl("patch_matrix_rest")
     a.b("mw_signal")
     a.label("mw_active")
-    # 0x00A3CC re-enabled row EXTI; mask it back out because SCTM0 is active!
     a.ldr_lit(1, 0x40024040)        # EXTI CR
     a.ldr_i(2, 1)
     a.ldr_lit(3, ROW_MASK)
@@ -1201,13 +1740,11 @@ def emit_clocks(a):
     a.str_i(4, 6, 0x30)
 
     a.ldr_i(4, 6, 0x24)             # --- AHBCCR
-    a.lsrs_i(0, 4, 11)              # USBEN
-    a.bcc("hs", "ic_usb")
-    a.movs_i(0, 1)
-    a.bics(4, 0)                    # Flash clock stops during WFI (Manual §5.3.1)
-    a.movs_i(0, 0x14)
+    # 1) Check PDMA idle ONLY when PDMAEN (bit 4 = 0x10) is clocked (never read 0x40090000 unclocked!).
+    #    Gate PDMAEN OFF as soon as PDMA is idle, even while a key is held or USB is active.
+    a.movs_i(0, 0x10)               # PDMAEN
     a.tst(4, 0)
-    a.bcc("eq", "ic_ahb")
+    a.bcc("eq", "ic_pdma_done")
     a.ldr_lit(1, 0x40090000)
     a.movs_i(2, 0)
     for channel in range(6):
@@ -1221,11 +1758,32 @@ def emit_clocks(a):
     a.ldr_i(5, 1, 0x10)             # and their interrupt enables
     a.ands(3, 5)
     a.orrs(2, 3)
-    a.bcc("ne", "ic_ahb")
-    a.bics(4, 0)                    # PDMA off; SRAM stops during WFI (BMEN|APBEN stay on)
+    a.bcc("ne", "ic_pdma_busy")
+    a.bics(4, 0)                    # PDMA idle -> gate PDMAEN OFF
+    a.label("ic_pdma_done")
+    # 2) FMCEN (bit 0) & SRAMEN (bit 2): keep ON while USBEN==1 or MATRIX_STATE.active==1
+    #    (eliminates BLE WFI Flash/SRAM wake glitches during 2 kHz SCTM0); gate OFF at quiet rest.
+    a.lsrs_i(0, 4, 11)              # USBEN
+    a.bcc("hs", "ic_keep_mem")
+    a.ldr_lit(1, MATRIX_STATE)
+    a.ldrb_i(1, 1, 30)
+    a.cmp_i(1, 0)
+    a.bcc("ne", "ic_keep_mem")
+    a.movs_i(0, 5)
+    a.bics(4, 0)                    # quiet BLE rest WFI: FMCEN=0, SRAMEN=0 (BMEN|APBEN stay on)
     a.b("ic_ahb")
-    a.label("ic_usb")
-    a.movs_i(0, 5)                  # as stock while the USB clock runs (FMCEN|SRAMEN)
+    a.label("ic_pdma_busy")
+    a.lsrs_i(0, 4, 11)
+    a.bcc("hs", "ic_keep_mem")
+    a.ldr_lit(1, MATRIX_STATE)
+    a.ldrb_i(1, 1, 30)
+    a.cmp_i(1, 0)
+    a.bcc("ne", "ic_keep_mem")
+    a.movs_i(0, 1)
+    a.bics(4, 0)                    # PDMA active at rest: keep PDMAEN|SRAMEN, stop FMCEN in WFI
+    a.b("ic_ahb")
+    a.label("ic_keep_mem")
+    a.movs_i(0, 5)                  # keep FMCEN|SRAMEN ON during USB or active SCTM0 polling
     a.orrs(4, 0)
     a.label("ic_ahb")
     a.str_i(4, 6, 0x24)
@@ -1283,6 +1841,20 @@ def build_patch_code(stock=None):
     # ------------------------------------------------------------------
     a.label("patch_init_keymap")
     a.push([4], lr=True)
+    # Zero high-SRAM v8.0 buffers (DEBOUNCE_CTR 70 B + pad 2 B + USB_EP1_BUF 32 B = 104 B)
+    # ONCE on cold boot/reset (guarded by Keil ZI flag HIGH_SRAM_INITED) so runtime keymap/macro
+    # saves NEVER wipe active debounce states or held keys!
+    a.ldr_lit(4, HIGH_SRAM_INITED)
+    a.ldrb_i(0, 4, 0)
+    a.cmp_i(0, 0)
+    a.bcc("ne", "init_hi_ok")
+    a.movs_i(0, 1)
+    a.strb_i(0, 4, 0)
+    a.ldr_lit(0, DEBOUNCE_CTR)
+    a.movs_i(1, 104)
+    a.movs_i(2, 0)
+    a.bl(0x00642C)
+    a.label("init_hi_ok")
     a.ldr_lit(0, KEYMAP_RAM_NEW)
     a.ldr_lit(1, 0x20000334)
     a.str_i(0, 1, 0x4)   # [0x20000338] = KEYMAP_RAM_NEW
@@ -1529,6 +2101,27 @@ def build_patch_code(stock=None):
     a.movs_i(5, 4)
     a.label("scan_not3")
     a.uxtb(6, 5)
+    a.bx_lr()
+
+    # Hook 69 @ 0x007768 inside scan_special_keys(0x00775C): replaces stock memset(0x2000176C+10, 560, 0)
+    # so saving a keymap/macro at runtime clears ONLY byte +10 (special_mask) of all 70 key records
+    # WITHOUT wiping flags(+15)/timestamps/held-key state (prevents stuck held Backspace on save!).
+    # In: r0 = 0x2000176C + 10, r2 = 0. Preserves r4..r7.
+    a.label("patch_clear_special_masks")
+    a.movs_i(3, 70)
+    a.label("pcsm_loop")
+    a.strb_i(2, 0, 0)
+    a.adds_i8(0, 8)
+    a.subs_i3(3, 3, 1)
+    a.bcc("ne", "pcsm_loop")
+    a.ldr_lit(1, 0x200019B4)        # count (currently held keys)
+    a.ldrb_i(1, 1, 0)
+    a.cmp_i(1, 0)
+    a.bcc("eq", "pcsm_done")
+    a.ldr_lit(1, MATRIX_STATE)
+    a.movs_i(3, 1)
+    a.strb_i(3, 1, 31)              # force next KeyMatrix tick to re-evaluate updated +10 masks
+    a.label("pcsm_done")
     a.bx_lr()
 
     # ------------------------------------------------------------------
@@ -2925,6 +3518,247 @@ def build_patch_code(stock=None):
     a.label("uq_done")
     a.pop([4, 5, 6, 7], pc=True)
 
+    # Hooks 66a-66c: Dedicated High-Priority Zero-Loss BLE Keyboard HID Queue (HID_BLE_Q)
+    # Normal keyboard reports (0x00925E) NEVER block Priority-9 Keyboard Driver and NEVER drop
+    # the authoritative latest state (e.g. all-up release). Thread Uart drains HID_BLE_Q AHEAD
+    # of every queued vendor/status frame in the 255 B ring buffer!
+    # Hook 66a @ 0x00925E: In r4 = kbd_report_buf (8-byte HID report at [r4+1..r4+8]).
+    a.label("patch_ble_hid_enqueue")
+    a.push([4], lr=True)
+    a.mrs_primask(3)
+    a.cpsid_i()
+    a.ldr_lit(0, HID_BLE_Q)         # +0 rd, +1 wr, +2 count, +4..+35 reports[4][8]
+    a.ldrb_i(1, 0, 2)               # count (0..4)
+    a.cmp_i(1, 4)
+    a.bcc("lo", "bhe_push")
+    # Queue saturated (4 reports pending): coherently overwrite newest slot (wr-1)&3
+    # so the latest authoritative state (especially ALL-UP release!) is NEVER lost.
+    a.ldrb_i(2, 0, 1)               # wr
+    a.subs_i3(2, 2, 1)
+    a.movs_i(1, 3)
+    a.ands(2, 1)
+    a.b("bhe_copy")
+    a.label("bhe_push")
+    a.ldrb_i(2, 0, 1)               # slot = wr
+    a.adds_i3(1, 1, 1)
+    a.strb_i(1, 0, 2)               # count += 1
+    a.adds_i3(1, 2, 1)
+    a.movs_i(4, 3)
+    a.ands(1, 4)
+    a.strb_i(1, 0, 1)               # wr = (wr + 1) & 3
+    a.label("bhe_copy")
+    a.lsls_i(2, 2, 3)               # slot * 8
+    a.adds_i8(2, 4)                 # +4
+    a.adds_r(0, 0, 2)               # dst = &reports[slot][0]
+    a.ldr_sp(4, 0)                  # reload saved r4 = kbd_report_buf!
+    for i in range(8):
+        a.ldrb_i(1, 4, 1 + i)
+        a.strb_i(1, 0, i)
+    a.msr_primask(3)
+    a.bl(0x00CF20)                  # wake Thread Uart (event bit 0x04)
+    a.pop([4], pc=True)
+
+    # Hook 66b @ 0x00CEE8: Thread Uart has work if HID_BLE_Q non-empty OR vendor ringbuf used > 0.
+    a.label("patch_uart_has_work")
+    a.ldr_lit(1, HID_BLE_Q)
+    a.ldrb_i(1, 1, 2)
+    a.cmp_i(1, 0)
+    a.bcc("eq", "patch_ringbuf_used")
+    a.movs_i(0, 18)
+    a.bx_lr()
+
+    # Hook 66c @ 0x00CE88: Thread Uart pops HID_BLE_Q FIRST (preempting queued vendor frames!).
+    # In : r4 = 0x2000150C (uart ctx, TX buf at r4+4), r5 = 0x20001610 (vendor ringbuf).
+    # Out: r0 = 1 -> 18-byte Liana HID frame ready at [r4+4..r4+21] (branch to 0x00CEB4);
+    #      r0 = 0 -> popped 1 byte from vendor ringbuf into [r4+4] (continue at 0x00CE92).
+    a.label("patch_uart_pop_hid")
+    a.push([3, 4, 5], lr=True)      # 16 B = exact 8-byte AAPCS SP alignment for bl 0x00DC9A!
+    a.mrs_primask(3)
+    a.cpsid_i()
+    a.ldr_lit(0, HID_BLE_Q)
+    a.ldrb_i(1, 0, 2)               # count
+    a.cmp_i(1, 0)
+    a.bcc("eq", "uph_vendor")
+    a.subs_i3(1, 1, 1)
+    a.strb_i(1, 0, 2)               # count -= 1
+    a.ldrb_i(2, 0, 0)               # rd
+    a.adds_i3(1, 2, 1)
+    a.movs_i(5, 3)
+    a.ands(1, 5)
+    a.strb_i(1, 0, 0)               # rd = (rd + 1) & 3
+    a.lsls_i(2, 2, 3)
+    a.adds_i8(2, 4)
+    a.adds_r(0, 0, 2)               # src = &reports[slot][0] (4-byte aligned)
+    a.ldr_i(1, 0, 0)                # HID bytes 0..3
+    a.ldr_i(2, 0, 4)                # HID bytes 4..7
+    a.msr_primask(3)
+    # Write exact 18-byte Liana v1.2 HID frame into [r4+4 .. r4+21]:
+    # 7b 12 53 00 0a 00 00 7d 10 04 <8-byte HID payload>
+    a.ldr_lit(0, 0x0053127B)
+    a.str_i(0, 4, 4)                # [r4+4..7]  = 7b 12 53 00
+    a.ldr_lit(0, 0x7D00000A)
+    a.str_i(0, 4, 8)                # [r4+8..11] = 0a 00 00 7d  (sets [r4+8]=10 -> 10+8=18 B!)
+    a.ldr_lit(0, 0x0410)
+    a.strh_i(0, 4, 12)              # [r4+12..13]= 10 04
+    a.strh_i(1, 4, 14)              # HID bytes 0..1 (halfword-aligned at r4+14!)
+    a.lsrs_i(1, 1, 16)
+    a.strh_i(1, 4, 16)              # HID bytes 2..3
+    a.strh_i(2, 4, 18)              # HID bytes 4..5
+    a.lsrs_i(2, 2, 16)
+    a.strh_i(2, 4, 20)              # HID bytes 6..7
+    a.movs_i(0, 1)
+    a.pop([3, 4, 5], pc=True)
+    a.label("uph_vendor")
+    a.msr_primask(3)
+    a.movs_i(2, 1)
+    a.adds_i3(1, 4, 4)
+    a.mov_r(0, 5)
+    a.bl(0x00DC9A)                  # original ringbuf_pop(r5, r4+4, 1)
+    a.movs_i(0, 0)
+    a.pop([3, 4, 5], pc=True)
+
+    # Hooks 67a-67c: Zero-Drop Authoritative USB EP1 IN Handoff (6KRO 9B & NKRO 32B)
+    # Hook 67a/67b @ 0x009218 & 0x00924A: In r0=ep(1), r1=buf, r2=len (9 or 32).
+    # Always tries USBDCore_EPTWriteINData first under PRIMASK so USB bus reset/suspend
+    # can NEVER deadlock on a stale valid flag; if EP1 hardware is busy (returns 0), stashes
+    # the latest authoritative report into USB_EP1_BUF for immediate submission in EP1 ISR.
+    # Hook 67a @ 0x009200: Unified Zero-Drop Atomic USB Keyboard HID Send (6KRO & NKRO).
+    # Replaces stock's two unlocked 0x00C9F8 state checks (0x009200 & 0x009250, which had a
+    # Resume TOCTOU drop window), 65536-cycle NKRO spin (0x009226), unchecked 0x00BB0A return,
+    # and unsaved Suspend wake (0x009258) with ONE single PRIMASK-atomic decision:
+    #   - state == 6 (CONFIGURED): try USBDCore_EPTWriteINData(1, ptr, len) immediately
+    #     (immune to bus-reset deadlock); on success clear valid=0; if EP1 busy stash latest
+    #     authoritative report (valid=1) for EP1 completion ISR (Hook 67b).
+    #   - state == 3 (SUSPENDED): stash latest authoritative report (valid=1) AND trigger
+    #     remote wakeup (0x00C9EC, 3 MMIO writes) inside the SAME PRIMASK critical section ->
+    #     ZERO TOCTOU window for USB Resume or Bus Reset!
+    #   - other (e.g. state == 4 Reset/detached): restore PRIMASK and return without stashing.
+    # In: r4 = kbd_report_buf (set at 0x0091F6). Preserves r4..r7. 8-byte SP aligned at all BLs.
+    a.label("patch_usb_hid_send")
+    a.push([4, 5, 6], lr=True)      # 16 B -> 8-byte SP aligned
+    a.bl(0x008278)                  # 0 = 6KRO (9 B @ r4), 1 = NKRO (32 B @ r4+9)
+    a.cmp_i(0, 0)
+    a.bcc("ne", "uhs_chk_nkro")
+    a.movs_i(0, 1)
+    a.strb_i(0, 4, 0)               # 6KRO report ID = 1
+    a.mov_r(5, 4)
+    a.movs_i(6, 9)
+    a.b("uhs_atomic")
+    a.label("uhs_chk_nkro")
+    a.cmp_i(0, 1)
+    a.bcc("ne", "uhs_ret")
+    a.movs_i(0, 2)
+    a.strb_i(0, 4, 9)               # NKRO report ID = 2
+    a.mov_r(5, 4)
+    a.adds_i8(5, 9)
+    a.movs_i(6, 32)
+    a.label("uhs_atomic")
+    a.mrs_primask(4)                # save PRIMASK in r4 (caller's r4 is on stack)
+    a.cpsid_i()
+    a.ldr_lit(0, 0x200029E4)
+    a.ldr_i(0, 0, 0)                # pUSBDCore
+    a.movs_i(1, 0x32)
+    a.ldrb_r(0, 0, 1)               # state
+    a.cmp_i(0, 6)                   # USB_STATE_CONFIGURED?
+    a.bcc("ne", "uhs_chk_susp")
+    a.movs_i(0, 1)
+    a.mov_r(1, 5)
+    a.mov_r(2, 6)
+    a.bl(0x00BB0A)                  # USBDCore_EPTWriteINData(1, ptr, len)
+    a.cmp_i(0, 0)
+    a.bcc("eq", "uhs_stash_only")   # EP1 busy -> stash authoritative latest report!
+    a.ldr_lit(3, USB_EP1_HDR)
+    a.movs_i(0, 0)
+    a.strb_i(0, 3, 0)               # supersede any stale pending report (valid = 0)
+    a.b("uhs_unlock")
+    a.label("uhs_chk_susp")
+    a.cmp_i(0, 3)                   # USB_STATE_SUSPENDED?
+    a.bcc("ne", "uhs_unlock")       # Bus Reset / detached -> do NOT stash or remote-wake!
+    a.bl("uhs_copy_stash")
+    a.bl(0x00C9EC)                  # stock USB remote wakeup (3 MMIO writes inside PRIMASK)
+    a.b("uhs_unlock")
+    a.label("uhs_stash_only")
+    a.bl("uhs_copy_stash")
+    a.label("uhs_unlock")
+    a.msr_primask(4)
+    a.label("uhs_ret")
+    a.pop([4, 5, 6], pc=True)
+
+    # Leaf helper called from patch_usb_hid_send under PRIMASK (preserves r4..r6)
+    a.label("uhs_copy_stash")
+    a.ldr_lit(1, USB_EP1_BUF)
+    a.movs_i(2, 0)
+    a.label("uhs_copy")
+    a.ldrb_r(0, 5, 2)
+    a.strb_r(0, 1, 2)
+    a.adds_i3(2, 2, 1)
+    a.cmp_r(2, 6)
+    a.bcc("lo", "uhs_copy")
+    a.ldr_lit(3, USB_EP1_HDR)
+    a.strb_i(6, 3, 1)               # len
+    a.movs_i(0, 1)
+    a.strb_i(0, 3, 0)               # valid = 1
+    a.bx_lr()
+
+    # Hook 67b @ 0x00C99E inside USB EPn ISR: immediately submit pending EP1 IN report on completion!
+    # In: r0 = USB_ISR bitmask to clear, r4 = ep_num (1..7). Must preserve r4..r7.
+    a.label("patch_usb_ep_done")
+    a.push([4], lr=True)
+    a.bl(0x00B998)                  # stock USB_ISR clear
+    a.cmp_i(4, 1)                   # EP1 completed?
+    a.bcc("ne", "ued_done")
+    a.ldr_lit(3, USB_EP1_HDR)
+    a.ldrb_i(0, 3, 0)               # valid?
+    a.cmp_i(0, 0)
+    a.bcc("eq", "ued_done")
+    a.ldrb_i(2, 3, 1)               # len
+    a.ldr_lit(1, USB_EP1_BUF)
+    a.movs_i(0, 1)
+    a.bl(0x00BB0A)                  # submit stashed authoritative report immediately!
+    a.cmp_i(0, 0)
+    a.bcc("eq", "ued_done")
+    a.ldr_lit(3, USB_EP1_HDR)
+    a.movs_i(0, 0)
+    a.strb_i(0, 3, 0)               # valid = 0
+    a.label("ued_done")
+    a.pop([4], pc=True)
+
+    # Hook 67c @ 0x00C92C (USB Resume ISR, right after 0x00CA82 restores USB_STATE_CONFIGURED):
+    # Clear RESUMEIF (r0=8) and immediately flush any stashed suspend report on EP1 IN!
+    # In: r0 = 8, r6 = pUSBDCore. Preserves r4..r7.
+    a.label("patch_usb_resume_flush")
+    a.push([4], lr=True)
+    a.bl(0x00B998)                  # stock clear RESUMEIF
+    a.ldr_lit(3, USB_EP1_HDR)
+    a.ldrb_i(0, 3, 0)               # valid?
+    a.cmp_i(0, 0)
+    a.bcc("eq", "urf_done")
+    a.movs_i(1, 0x32)
+    a.ldrb_r(0, 6, 1)               # pUSBDCore->state
+    a.cmp_i(0, 6)                   # USB_STATE_CONFIGURED?
+    a.bcc("ne", "urf_done")
+    a.ldrb_i(2, 3, 1)               # len
+    a.ldr_lit(1, USB_EP1_BUF)
+    a.movs_i(0, 1)
+    a.bl(0x00BB0A)                  # flush stashed authoritative report immediately!
+    a.cmp_i(0, 0)
+    a.bcc("eq", "urf_done")
+    a.ldr_lit(3, USB_EP1_HDR)
+    a.movs_i(0, 0)
+    a.strb_i(0, 3, 0)               # valid = 0
+    a.label("urf_done")
+    a.pop([4], pc=True)
+
+    # Hook 67f @ 0x00C91C (USB Bus Reset ISR): clear stale pre-reset EP1 stash before clearing RSTIF!
+    a.label("patch_usb_reset_clear")
+    a.push([4], lr=True)
+    a.ldr_lit(1, USB_EP1_HDR)
+    a.movs_i(2, 0)
+    a.strb_i(2, 1, 0)               # valid = 0
+    a.bl(0x00B998)                  # stock clear RSTIF
+    a.pop([4], pc=True)
+    a.flush_pool()
+
     a.label("patch_ringbuf_push")
     a.push([3, 4, 5, 6, 7], lr=True)  # 24 B = 8-byte SP aligned; [sp+0] = scratch
     a.mov_r(4, 0)                   # r4 = rb
@@ -3198,10 +4032,11 @@ def build_patch_code(stock=None):
     a.wfi()
     a.pop([4], pc=True)
 
-    # Hook 39a @ 0x00A4C4: Veto_KeyMatrix (60 ms grace + DUAL_ROLE guard + u16 wraparound fix)
+    # Hook 39a @ 0x00A4C4: Veto_KeyMatrix (60 ms grace + DUAL_ROLE + KEY_FIFO guard + u16 wraparound fix)
     a.label("patch_veto_keymatrix")
     a.push([4], lr=True)
     a.bl(0x0090B4)                 # r0 = now
+    a.mov_r(4, 0)                  # r4 = now
     a.ldr_lit(1, 0x20001D14)
     a.ldr_i(1, 1, 0x18)
     a.movs_i(2, 0x92)
@@ -3209,22 +4044,30 @@ def build_patch_code(stock=None):
     a.adds_r(1, 1, 2)
     a.ldrb_i(2, 1, 0)              # any key physically pressed?
     a.ldr_lit(3, MATRIX_STATE)     # or the sampling timer running?
-    a.ldrb_i(3, 3, 30)
-    a.orrs(2, 3)
+    a.ldrb_i(0, 3, 30)
+    a.orrs(2, 0)
+    a.ldr_lit(3, KEY_FIFO_HDR)     # or ordered edge / resync pending in KEY_FIFO?
+    a.ldrb_i(0, 3, 0)              # rd
+    a.ldrb_i(3, 3, 1)              # wr
+    a.eors(0, 3)
+    a.orrs(2, 0)
+    a.ldr_lit(3, KEY_FIFO_HDR)
+    a.ldrb_i(0, 3, 2)              # resync
+    a.orrs(2, 0)
     a.bcc("ne", "vkm_active")
     a.ldr_lit(3, DUAL_ROLE_STATE)
     a.ldrb_i(2, 3, 0)              # dual-role PENDING or HOLD_ACTIVE?
     a.cmp_i(2, 0)
     a.bcc("ne", "vkm_active")
     a.ldrh_i(2, 1, 4)              # last_active_tick
-    a.subs_r(0, 0, 2)
+    a.subs_r(0, 4, 2)
     a.uxth(0, 0)                   # u16 wraparound-safe elapsed
     a.cmp_i(0, 6)                  # 60 ms grace (down from 210 ms!)
     a.bcc("lo", "vkm_busy")
     a.movs_i(0, 0)                 # allow DeepSleep!
     a.pop([4], pc=True)
     a.label("vkm_active")
-    a.strh_i(0, 1, 4)
+    a.strh_i(4, 1, 4)
     a.label("vkm_busy")
     a.movs_i(0, 1)                 # veto sleep
     a.pop([4], pc=True)
@@ -3235,6 +4078,10 @@ def build_patch_code(stock=None):
     a.bl(0x0090B4)
     a.mov_r(4, 0)                  # r4 = now
     a.ldr_lit(5, 0x2000150C)
+    a.ldr_lit(0, HID_BLE_Q)
+    a.ldrb_i(0, 0, 2)              # pending high-priority BLE HID report?
+    a.cmp_i(0, 0)
+    a.bcc("ne", "vu_active")
     a.movs_i(0, 0x82)
     a.lsls_i(0, 0, 1)              # 0x104 -> ringbuf @ 0x20001610
     a.adds_r(0, 5, 0)
@@ -3244,6 +4091,12 @@ def build_patch_code(stock=None):
     a.ldrb_i(0, 5, 0)              # uart1_tx_busy?
     a.cmp_i(0, 0)
     a.bcc("ne", "vu_active")
+    # Hardware USART1->SIFR.TXC (bit 8 = 0x100): TX FIFO + shift register MUST be empty
+    # before DeepSleep1 can remux PA4 or stop PCLK (prevents tail truncation of Key-Up!).
+    a.ldr_lit(0, 0x40040010)       # USART1->SIFR
+    a.ldr_i(0, 0, 0)
+    a.lsrs_i(0, 0, 9)              # carry = bit 8 (TXC)
+    a.bcc("lo", "vu_active")
     a.ldr_lit(0, 0x20002A0C)
     a.ldrh_i(1, 0, 0)              # last_uart_tick
     a.subs_r(2, 4, 1)
@@ -3589,6 +4442,9 @@ def build_patch_code(stock=None):
     a.ldr_lit(0, PWR_STATE)
     a.movs_i(1, 1)
     a.strb_i(1, 0, 6)              # usb_is_gated = 1
+    a.ldr_lit(0, USB_EP1_HDR)
+    a.movs_i(1, 0)
+    a.strb_i(1, 0, 0)              # discard stale USB EP1 pending report on unplug
     a.label("upgo_done")
     a.pop([4], pc=True)
 
@@ -4347,6 +5203,8 @@ def main():
     verify_and_patch(buf, 0x00A260, "80b5 0121 a948 fef7", wrapper(0x00A260, "patch_matrix_exti"), "Row interrupt -> start sampling")
     verify_and_patch(buf, 0x00713E, "38b5 fff7 80ff 0025", wrapper(0x00713E, "patch_matrix_update"), "Key records from the latest sample")
     verify_and_patch(buf, 0x00A794, "03d0", encode_b(0x00A794, 0x00A79E), "KeyMatrix -> no endless loop while a key is down")
+    verify_and_patch(buf, 0x00A5AC, "204618e1", encode_bl(0x00A5AC, labels["patch_km_fast_dispatch"]),
+                     "KeyMatrix -> O(1) plain-key fast dispatch (skips 5600-cyc 70-key scan)")
     verify_and_patch(buf, 0x00A43E, "0120", struct.pack("<H", 0x2004), "KeyMatrix priority 1 -> 4 (above Misc=2 & Animate=3; event-driven)")
     # Move wake EXTI + scan to after SPI Flash (0x9C34) and LED rail (0xF0BA) wake,
     # so high-priority KeyMatrix preempts Misc cleanly without touching sleeping Flash.
@@ -4360,6 +5218,21 @@ def main():
     verify_and_patch(buf, 0x00F170, "38b5 0400 f9f79eff", usb_delay, "USB delay 0xF170 -> osDelay (no 500ms spin / wrap hang)")
 
     verify_and_patch(buf, 0x00CF16, "00f083fe", encode_bl(0x00CF16, labels["patch_uart_queue"]), "BLE queue full -> wait instead of dropping the packet")
+
+    # Hooks 66a-66c: Dedicated High-Priority Zero-Loss BLE Keyboard HID Queue
+    h66a = encode_bl(0x00925E, labels["patch_ble_hid_enqueue"]) + encode_b(0x009262, 0x00928E)
+    verify_and_patch(buf, 0x00925E, "0020 0090 0346", h66a, "BLE kbd HID -> zero-loss high-priority HID_BLE_Q")
+    verify_and_patch(buf, 0x00CEE8, "00f017ff", encode_bl(0x00CEE8, labels["patch_uart_has_work"]), "Thread Uart -> wake on HID_BLE_Q or vendor ringbuf")
+    h66c = encode_bl(0x00CE88, labels["patch_uart_pop_hid"]) + struct.pack("<H", 0x2800) + encode_bcc("ne", 0x00CE8E, 0x00CEB4) + struct.pack("<H", 0xBF00)
+    verify_and_patch(buf, 0x00CE88, "0122 211d 2800 00f0 04ff", h66c, "Thread Uart -> drain HID_BLE_Q ahead of vendor frames")
+
+    # Hooks 67a-67d: Unified Atomic Zero-Drop USB Keyboard HID Send (6KRO/NKRO/Suspend) + ISR Flush/Reset
+    h67a = encode_bl(0x009200, labels["patch_usb_hid_send"]) + encode_b(0x009204, 0x00928E)
+    verify_and_patch(buf, 0x009200, "03f0fafb 0628", h67a, "USB kbd HID -> single PRIMASK-atomic send/stash/suspend-wake (zero TOCTOU)")
+    verify_and_patch(buf, 0x00C99E, "fef7fbff", encode_bl(0x00C99E, labels["patch_usb_ep_done"]), "USB EPn ISR -> submit stashed EP1 IN report on completion")
+    verify_and_patch(buf, 0x00C92C, "fff734f8", encode_bl(0x00C92C, labels["patch_usb_resume_flush"]), "USB Resume ISR -> flush stashed suspend report immediately on EP1 IN")
+    verify_and_patch(buf, 0x00C91C, "fff73cf8", encode_bl(0x00C91C, labels["patch_usb_reset_clear"]), "USB Reset ISR -> clear stale pre-reset EP1 stash")
+    verify_and_patch(buf, 0x007768, "fef750fe", encode_bl(0x007768, labels["patch_clear_special_masks"]), "scan_special_keys -> clear only +10 special masks (preserves held keys across save)")
 
     verify_and_patch(buf, 0x00C100, "00f064f8", encode_bl(0x00C100, labels["patch_host_packet"]), "No sleep request while a BLE host is sending settings")
 
